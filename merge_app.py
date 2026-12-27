@@ -14,6 +14,7 @@ from merge_core import (
     MergeResult,
     MultiMergeResult,
     SUPPORTED_EXTENSIONS,
+    classify_shared_columns,
     clean_output_stem,
     list_excel_sheets,
     load_file_bytes,
@@ -195,7 +196,9 @@ def _cached_multi_merge(
     )
     file_keys = tuple((name, ckey) for name, _df, ckey in entries)
     override_key = tuple(sorted(key_overrides.items()))
-    param_key = tuple(sorted(merge_params.items()))
+    param_key = tuple(
+        (k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(merge_params.items())
+    )
     cache_key = (file_keys, override_key, param_key, is_preview)
     if cache_key not in cache:
         if len(cache) >= 24:
@@ -323,17 +326,83 @@ def _render_unified_merge(
             index=0,
             key="uni_base_file",
         )
+
+    base_idx = file_names.index(base_choice)
+    ordered_entries = [entries[base_idx]] + [e for i, e in enumerate(entries) if i != base_idx]
+
+    # Read any previously selected per-step key overrides from session_state
+    key_overrides: dict[str, tuple[str, str]] = {}
+    for step_idx, (fname, _df, _k) in enumerate(ordered_entries[1:]):
+        lk = st.session_state.get(f"uni_lkey_{step_idx}_{fname}")
+        rk = st.session_state.get(f"uni_rkey_{step_idx}_{fname}")
+        if lk and rk:
+            key_overrides[fname] = (lk, rk)
+
+    # Auto-classify shared columns as identical vs. differing per file (cached per file set)
+    file_set_sig = tuple((name, ckey) for name, _df, ckey in ordered_entries)
+    override_sig = tuple(sorted(key_overrides.items()))
+    col_class_cache: dict[
+        tuple[Any, ...], tuple[list[str], list[str], dict[str, float]]
+    ] = st.session_state.setdefault("_col_class_cache", {})
+    cc_key = (file_set_sig, override_sig)
+    if cc_key not in col_class_cache:
+        if len(col_class_cache) >= 24:
+            col_class_cache.clear()
+        col_class_cache[cc_key] = classify_shared_columns(
+            tables=[(name, df) for name, df, _k in ordered_entries],
+            key_overrides=key_overrides,
+        )
+    shared_same_cols, shared_diff_cols, _agreement_pct = col_class_cache[cc_key]
+    all_shared_cols = shared_same_cols + shared_diff_cols
+
+    combine_all_label = "Combine everything from all files (keep all unique IDs)"
+    default_mode_label = MERGE_MODES[0][1]
+
+    if st.session_state.get("_uni_last_file_sig") != file_set_sig:
+        st.session_state["_uni_last_file_sig"] = file_set_sig
+        st.session_state["uni_per_file_cols"] = list(shared_diff_cols)
+        st.session_state["uni_mode"] = (
+            combine_all_label if shared_diff_cols else default_mode_label
+        )
+    else:
+        if st.session_state.get("uni_mode") not in mode_labels:
+            st.session_state["uni_mode"] = default_mode_label
+        if "uni_per_file_cols" in st.session_state:
+            st.session_state["uni_per_file_cols"] = [
+                c for c in st.session_state["uni_per_file_cols"] if c in all_shared_cols
+            ]
+
     with c2:
         mode_label = st.selectbox(
             "How to combine rows",
             options=mode_labels,
-            index=0,
             key="uni_mode",
         )
     mode_code = MERGE_MODE_BY_LABEL[mode_label]
 
-    base_idx = file_names.index(base_choice)
-    ordered_entries = [entries[base_idx]] + [e for i, e in enumerate(entries) if i != base_idx]
+    selected_per_file_cols: list[str] = []
+    if all_shared_cols:
+        selected_per_file_cols = st.multiselect(
+            "Columns with values that differ per file (keep a separate column for each file)",
+            options=all_shared_cols,
+            key="uni_per_file_cols",
+            help=(
+                "Selected columns are kept separately for each file (labeled with the filename). "
+                "All other shared columns are merged into one column, filling any blank cells automatically."
+            ),
+        )
+        kept_once_cols = [c for c in all_shared_cols if c not in selected_per_file_cols]
+        summary_parts: list[str] = []
+        if kept_once_cols:
+            summary_parts.append(
+                "Kept once (shared): " + ", ".join(f"`{c}`" for c in kept_once_cols)
+            )
+        if selected_per_file_cols:
+            summary_parts.append(
+                "Kept per file: " + ", ".join(f"`{c}`" for c in selected_per_file_cols)
+            )
+        if summary_parts:
+            st.caption(" • ".join(summary_parts))
 
     remove_dup_cols, fill_missing, ignore_case, split_semicolon, dup_strategy = (
         _render_matching_options("uni")
@@ -347,15 +416,9 @@ def _render_unified_merge(
         "ignore_case": ignore_case,
         "trim_spaces": True,
         "split_semicolon": split_semicolon,
+        "per_file_cols": selected_per_file_cols,
+        "group_per_file_cols": True,
     }
-
-    # Read any previously selected per-step key overrides from session_state
-    key_overrides: dict[str, tuple[str, str]] = {}
-    for step_idx, (fname, _df, _k) in enumerate(ordered_entries[1:]):
-        lk = st.session_state.get(f"uni_lkey_{step_idx}_{fname}")
-        rk = st.session_state.get(f"uni_rkey_{step_idx}_{fname}")
-        if lk and rk:
-            key_overrides[fname] = (lk, rk)
 
     base_df = ordered_entries[0][1]
     is_large = len(base_df) > FAST_PREVIEW_THRESHOLD
@@ -488,7 +551,8 @@ def _render_unified_merge(
     dl_sig = (
         tuple((n, k) for n, _d, k in ordered_entries),
         tuple(sorted(key_overrides.items())),
-        tuple(sorted(merge_params.items())),
+        tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(merge_params.items())),
+        tuple(selected_per_file_cols),
         tuple(drop_cols),
         tuple(sorted(renames.items())),
     )

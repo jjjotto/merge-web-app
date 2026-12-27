@@ -16,6 +16,7 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from merge_core import (
+    classify_shared_columns,
     clean_output_stem,
     list_excel_sheets,
     load_file_bytes,
@@ -221,3 +222,113 @@ def test_merge_multiple_tables_and_overrides():
     )
     assert res_ov.steps[0].left_key == "protein_accession"
     assert res_ov.steps[0].right_key == "accession"
+
+
+def test_classify_shared_columns_and_per_file_merge():
+    # Proteome Discoverer-style exports with a blank spacer row each
+    def _to_csv_loaded(df: pd.DataFrame, name: str) -> pd.DataFrame:
+        raw = df.to_csv(index=False).encode("utf-8")
+        loaded, _meta = load_file_bytes(raw, name)
+        return loaded
+
+    f1 = _to_csv_loaded(
+        pd.DataFrame(
+            {
+                "Protein FDR Confidence Combined": ["High", "High", "High", None],
+                "Master": ["Master Protein", "Master Protein", "Master Protein", None],
+                "Accession": ["P1", "P2", "P3", None],
+                "Description": ["Prot 1", "Prot 2", "Prot 3", None],
+                "MW in kDa": [40.1, 50.2, 60.3, None],
+                "% Coverage": [50, 40, 30, None],
+                "# Peptides": [10, 8, 6, None],
+                "# PSMs": [25, 20, 15, None],
+                "# Unique Peptides": [9, 7, 5, None],
+            }
+        ),
+        "sample1.csv",
+    )
+    f2 = _to_csv_loaded(
+        pd.DataFrame(
+            {
+                "Protein FDR Confidence Combined": ["High", "High", "High", None],
+                "Master": ["Master Protein", "Master Protein", "Master Protein", None],
+                "Accession": ["P1", "P2", "P4", None],
+                "Description": ["Prot 1", "Prot 2", "Prot 4", None],
+                "MW in kDa": [40.1, 50.2, 70.4, None],
+                "% Coverage": [72, 18, 55, None],
+                "# Peptides": [15, 3, 12, None],
+                "# PSMs": [44, 5, 30, None],
+                "# Unique Peptides": [14, 2, 10, None],
+            }
+        ),
+        "sample2.csv",
+    )
+    f3 = _to_csv_loaded(
+        pd.DataFrame(
+            {
+                "Protein FDR Confidence Combined": ["High", "High", "High", None],
+                "Master": ["Master Protein", "Master Protein", "Master Protein", None],
+                "Accession": ["P1", "P3", "P5", None],
+                "Description": ["Prot 1", "Prot 3", "Prot 5", None],
+                "MW in kDa": [40.1, 60.3, 80.5, None],
+                "% Coverage": [61, 45, 22, None],
+                "# Peptides": [13, 9, 4, None],
+                "# PSMs": [33, 21, 7, None],
+                "# Unique Peptides": [11, 8, 3, None],
+            }
+        ),
+        "sample3.csv",
+    )
+
+    # Blank spacer rows dropped on load
+    assert len(f1) == 3
+    assert len(f2) == 3
+    assert len(f3) == 3
+
+    # Low-cardinality constant columns must not beat Accession as join key
+    assert suggest_key_pair(f1, f2)[:2] == ("Accession", "Accession")
+
+    tables = [("sample1.csv", f1), ("sample2.csv", f2), ("sample3.csv", f3)]
+    same_cols, diff_cols, _pct = classify_shared_columns(tables)
+    assert "Protein FDR Confidence Combined" in same_cols
+    assert "Master" in same_cols
+    assert "Description" in same_cols
+    assert "MW in kDa" in same_cols
+    for metric in ("% Coverage", "# Peptides", "# PSMs", "# Unique Peptides"):
+        assert metric in diff_cols
+
+    res = merge_multiple_tables(
+        tables,
+        mode="combine_all",
+        per_file_cols=diff_cols,
+        group_per_file_cols=True,
+    )
+    assert set(res.df["Accession"]) == {"P1", "P2", "P3", "P4", "P5"}
+    # Shared metadata filled across all files, including P4 (only in f2) and P5 (only in f3)
+    assert res.df["Description"].isna().sum() == 0
+    assert res.df["MW in kDa"].isna().sum() == 0
+    assert res.df.loc[res.df["Accession"] == "P4", "Description"].iloc[0] == "Prot 4"
+    assert res.df.loc[res.df["Accession"] == "P5", "MW in kDa"].iloc[0] == 80.5
+
+    # Per-file metric columns are labeled and grouped by metric
+    expected_tail = [
+        "% Coverage (sample1)",
+        "% Coverage (sample2)",
+        "% Coverage (sample3)",
+        "# Peptides (sample1)",
+        "# Peptides (sample2)",
+        "# Peptides (sample3)",
+        "# PSMs (sample1)",
+        "# PSMs (sample2)",
+        "# PSMs (sample3)",
+        "# Unique Peptides (sample1)",
+        "# Unique Peptides (sample2)",
+        "# Unique Peptides (sample3)",
+    ]
+    assert list(res.df.columns) == [
+        "Protein FDR Confidence Combined",
+        "Master",
+        "Accession",
+        "Description",
+        "MW in kDa",
+    ] + expected_tail

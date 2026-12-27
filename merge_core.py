@@ -45,7 +45,7 @@ MERGE_MODES: list[tuple[str, str, str, str]] = [
     ),
     (
         "combine_all",
-        "Combine everything from both files",
+        "Combine everything from all files (keep all unique IDs)",
         "Keeps every row from both files, even if a row only appears in one file.",
         "outer",
     ),
@@ -278,6 +278,7 @@ def load_file_bytes(
     else:
         raise ValueError(f"Unsupported file format: .{ext or 'unknown'}")
 
+    df = df.dropna(how="all").reset_index(drop=True)
     meta["rows"] = len(df)
     meta["columns"] = len(df.columns)
     return df, meta
@@ -323,6 +324,18 @@ def _name_similarity_bonus(col_a: str, col_b: str) -> float:
     return 0.0
 
 
+def _id_column_bonus(col_a: str, col_b: str) -> float:
+    tokens_a = set(re.split(r"[_\-\s.]+", col_a.lower().strip())) - {""}
+    tokens_b = set(re.split(r"[_\-\s.]+", col_b.lower().strip())) - {""}
+    has_a = bool(tokens_a & _COMMON_ID_TOKENS)
+    has_b = bool(tokens_b & _COMMON_ID_TOKENS)
+    if has_a and has_b:
+        return 0.35
+    if has_a or has_b:
+        return 0.12
+    return 0.0
+
+
 def suggest_key_pair(
     main_df: pd.DataFrame,
     lookup_df: pd.DataFrame,
@@ -337,15 +350,21 @@ def suggest_key_pair(
             0.0,
         )
 
-    main_sets: dict[str, set[str]] = {}
-    for col in main_df.columns:
-        norm = normalize_key_series(main_df[col].dropna().head(sample_size)).dropna()
-        main_sets[col] = set(norm.tolist())
+    def _summarize_cols(df: pd.DataFrame) -> dict[str, tuple[set[str], float, float]]:
+        stats: dict[str, tuple[set[str], float, float]] = {}
+        for col in df.columns:
+            norm = normalize_key_series(df[col].dropna().head(sample_size)).dropna()
+            if norm.empty:
+                stats[col] = (set(), 0.0, 0.0)
+                continue
+            vals = set(norm.tolist())
+            uniq_ratio = len(vals) / len(norm)
+            avg_len = sum(len(v) for v in vals) / len(vals)
+            stats[col] = (vals, uniq_ratio, avg_len)
+        return stats
 
-    lookup_sets: dict[str, set[str]] = {}
-    for col in lookup_df.columns:
-        norm = normalize_key_series(lookup_df[col].dropna().head(sample_size)).dropna()
-        lookup_sets[col] = set(norm.tolist())
+    main_stats = _summarize_cols(main_df)
+    lookup_stats = _summarize_cols(lookup_df)
 
     best_score = -1.0
     best_pair: tuple[str | None, str | None, int, float] = (
@@ -355,10 +374,10 @@ def suggest_key_pair(
         0.0,
     )
 
-    for m_col, m_vals in main_sets.items():
+    for m_col, (m_vals, uniq_m, avg_len_m) in main_stats.items():
         if not m_vals:
             continue
-        for l_col, l_vals in lookup_sets.items():
+        for l_col, (l_vals, uniq_l, avg_len_l) in lookup_stats.items():
             if not l_vals:
                 continue
             overlap = len(m_vals & l_vals)
@@ -367,9 +386,18 @@ def suggest_key_pair(
                 overlap = len(split_vals & l_vals)
 
             pct = (overlap / len(m_vals)) * 100.0
-            score = (overlap / len(m_vals)) + _name_similarity_bonus(str(m_col), str(l_col))
-            if overlap == 0:
-                score = _name_similarity_bonus(str(m_col), str(l_col)) * 0.1
+            name_bonus = _name_similarity_bonus(str(m_col), str(l_col))
+            id_bonus = _id_column_bonus(str(m_col), str(l_col))
+            if overlap > 0:
+                overlap_ratio = overlap / len(m_vals)
+                avg_uniq = 0.5 * (uniq_m + uniq_l)
+                effective_overlap = overlap_ratio * (0.25 + 0.75 * avg_uniq)
+                if len(m_vals) <= 1 or len(l_vals) <= 1:
+                    effective_overlap *= 0.05
+                long_text_penalty = -0.15 if (avg_len_m > 40 or avg_len_l > 40) else 0.0
+                score = effective_overlap + name_bonus + id_bonus + long_text_penalty
+            else:
+                score = (name_bonus + id_bonus) * 0.1
 
             if score > best_score:
                 best_score = score
@@ -608,6 +636,119 @@ class MultiMergeResult:
     match_status: pd.Series = field(default_factory=lambda: pd.Series(dtype="object"))
 
 
+def _unique_file_labels(filenames: list[str]) -> list[str]:
+    """Return unique short column-suffix labels derived from filenames."""
+    counts: dict[str, int] = {}
+    labels: list[str] = []
+    for name in filenames:
+        stem = clean_output_stem(name)
+        seen = counts.get(stem, 0) + 1
+        counts[stem] = seen
+        labels.append(stem if seen == 1 else f"{stem}_{seen}")
+    return labels
+
+
+def classify_shared_columns(
+    tables: list[tuple[str, pd.DataFrame]],
+    key_overrides: dict[str, tuple[str, str]] | None = None,
+    agreement_threshold: float = 0.85,
+    sample_size: int = 1000,
+    ignore_case: bool = True,
+    trim_spaces: bool = True,
+) -> tuple[list[str], list[str], dict[str, float]]:
+    """Classify shared non-key columns as identical across files vs. differing per file."""
+    if len(tables) < 2:
+        return [], [], {}
+
+    overrides = key_overrides or {}
+    base_name, base_df = tables[0]
+    table_keys: list[str] = []
+    base_key: str | None = None
+
+    for idx, (fname, fdf) in enumerate(tables[1:], start=1):
+        override = overrides.get(fname)
+        if override is not None and override[0] in base_df.columns and override[1] in fdf.columns:
+            lk, rk = override
+        else:
+            s_left, s_right, _ov, _pct = suggest_key_pair(base_df, fdf)
+            lk = s_left or (str(base_df.columns[0]) if len(base_df.columns) else "")
+            rk = s_right or (str(fdf.columns[0]) if len(fdf.columns) else "")
+        if idx == 1:
+            base_key = lk
+        table_keys.append(rk)
+
+    all_keys = [base_key or ""] + table_keys
+
+    # Find all non-key columns appearing in 2+ tables (preserving first-seen order)
+    col_appearances: dict[str, list[int]] = {}
+    for idx, (_fname, fdf) in enumerate(tables):
+        join_key = all_keys[idx]
+        for col in fdf.columns:
+            if col == join_key:
+                continue
+            col_appearances.setdefault(str(col), []).append(idx)
+
+    shared_cols = [col for col, idxs in col_appearances.items() if len(idxs) >= 2]
+    if not shared_cols:
+        return [], [], {}
+
+    # Precompute normalized key series per table once
+    norm_keys: list[pd.Series] = [
+        normalize_key_series(fdf[all_keys[idx]], ignore_case=ignore_case, trim_spaces=trim_spaces)
+        if all_keys[idx] in fdf.columns
+        else pd.Series(pd.NA, index=fdf.index, dtype="object")
+        for idx, (_fname, fdf) in enumerate(tables)
+    ]
+
+    def _norm_val_series(s: pd.Series) -> pd.Series:
+        out = s.astype(str).str.strip()
+        out = out.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
+        return out
+
+    shared_same_cols: list[str] = []
+    shared_diff_cols: list[str] = []
+    agreement_pct: dict[str, float] = {}
+
+    for col in shared_cols:
+        idxs = col_appearances[col]
+        ref_idx = idxs[0]
+        ref_key_s = norm_keys[ref_idx]
+        ref_val_s = tables[ref_idx][1][col]
+        ref_df = pd.DataFrame({"_k": ref_key_s, "_v1": ref_val_s})
+        ref_df = ref_df[ref_df["_k"].notna() & ref_df["_v1"].notna()].drop_duplicates(
+            subset=["_k"], keep="first"
+        )
+
+        total_compared = 0
+        total_equal = 0
+
+        for other_idx in idxs[1:]:
+            oth_df = pd.DataFrame({"_k": norm_keys[other_idx], "_v2": tables[other_idx][1][col]})
+            oth_df = oth_df[oth_df["_k"].notna() & oth_df["_v2"].notna()].drop_duplicates(
+                subset=["_k"], keep="first"
+            )
+            joined = pd.merge(ref_df, oth_df, on="_k", how="inner")
+            if joined.empty:
+                continue
+            if len(joined) > sample_size:
+                joined = joined.head(sample_size)
+            v1 = _norm_val_series(joined["_v1"])
+            v2 = _norm_val_series(joined["_v2"])
+            eq_count = int((v1 == v2).sum())
+            total_equal += eq_count
+            total_compared += len(joined)
+
+        agreement = (total_equal / total_compared) if total_compared > 0 else 1.0
+        pct = round(agreement * 100.0, 1)
+        agreement_pct[col] = pct
+        if agreement >= agreement_threshold:
+            shared_same_cols.append(col)
+        else:
+            shared_diff_cols.append(col)
+
+    return shared_same_cols, shared_diff_cols, agreement_pct
+
+
 def merge_multiple_tables(
     tables: list[tuple[str, pd.DataFrame]],
     key_overrides: dict[str, tuple[str, str]] | None = None,
@@ -618,19 +759,60 @@ def merge_multiple_tables(
     ignore_case: bool = True,
     trim_spaces: bool = True,
     split_semicolon: bool = False,
+    per_file_cols: list[str] | None = None,
+    group_per_file_cols: bool = True,
 ) -> MultiMergeResult:
     """Sequentially merge 2+ tables into one combined DataFrame using auto-detected or overridden keys."""
     if len(tables) < 2:
         raise ValueError("At least 2 tables are required to merge.")
 
     overrides = key_overrides or {}
-    base_name, current_df = tables[0]
+    file_labels = _unique_file_labels([name for name, _df in tables])
+    per_file_list = list(dict.fromkeys(per_file_cols or []))
+    per_file_set = set(per_file_list)
+
+    # Resolve join keys against original (unrenamed) column names first
+    resolved_steps: list[tuple[str, str]] = []
+    base_orig_df = tables[0][1]
+    base_join_key: str | None = None
+    for idx, (next_name, next_df) in enumerate(tables[1:], start=1):
+        override = overrides.get(next_name)
+        if (
+            override is not None
+            and override[0] in base_orig_df.columns
+            and override[1] in next_df.columns
+        ):
+            left_key, right_key = override
+        else:
+            s_left, s_right, _ov, _pct = suggest_key_pair(base_orig_df, next_df)
+            left_key = s_left or str(base_orig_df.columns[0])
+            right_key = s_right or str(next_df.columns[0])
+        if idx == 1:
+            base_join_key = left_key
+        resolved_steps.append((left_key, right_key))
+
+    # Prepare renamed copies when keeping selected columns separately per file
+    prepared_tables: list[tuple[str, pd.DataFrame]] = []
+    if per_file_set:
+        for idx, (fname, fdf) in enumerate(tables):
+            own_key = base_join_key if idx == 0 else resolved_steps[idx - 1][1]
+            lbl = file_labels[idx]
+            rename_map = {
+                c: f"{c} ({lbl})"
+                for c in fdf.columns
+                if c in per_file_set and c != own_key
+            }
+            prepared_tables.append((fname, fdf.rename(columns=rename_map) if rename_map else fdf))
+    else:
+        prepared_tables = list(tables)
+
+    base_name, current_df = prepared_tables[0]
     total_base_rows = len(current_df)
     steps: list[MergeStepSummary] = []
     all_dropped: list[str] = []
     last_status = pd.Series("Matched", index=current_df.index, dtype="object")
 
-    for next_name, next_df in tables[1:]:
+    for step_idx, (next_name, next_df) in enumerate(prepared_tables[1:]):
         override = overrides.get(next_name)
         if (
             override is not None
@@ -639,9 +821,14 @@ def merge_multiple_tables(
         ):
             left_key, right_key = override
         else:
-            s_left, s_right, _ov, _pct = suggest_key_pair(current_df, next_df)
-            left_key = s_left or str(current_df.columns[0])
-            right_key = s_right or str(next_df.columns[0])
+            rk_candidate = resolved_steps[step_idx][1]
+            lk_candidate = base_join_key if base_join_key in current_df.columns else resolved_steps[step_idx][0]
+            if lk_candidate in current_df.columns and rk_candidate in next_df.columns:
+                left_key, right_key = lk_candidate, rk_candidate
+            else:
+                s_left, s_right, _ov, _pct = suggest_key_pair(current_df, next_df)
+                left_key = s_left or str(current_df.columns[0])
+                right_key = s_right or str(next_df.columns[0])
 
         step_res = merge_tables(
             main_df=current_df,
@@ -674,6 +861,23 @@ def merge_multiple_tables(
                 all_dropped.append(col)
         current_df = step_res.df
         last_status = step_res.match_status
+
+    # Group per-file columns cleanly by metric after shared columns
+    if per_file_list and group_per_file_cols:
+        grouped_cols: list[str] = []
+        grouped_set: set[str] = set()
+        for col in per_file_list:
+            for lbl in file_labels:
+                cname = f"{col} ({lbl})"
+                if cname in current_df.columns and cname not in grouped_set:
+                    grouped_cols.append(cname)
+                    grouped_set.add(cname)
+
+        shared_first = [c for c in current_df.columns if c not in grouped_set]
+        final_order = shared_first + grouped_cols
+        if len(final_order) < len(current_df.columns):
+            final_order.extend(c for c in current_df.columns if c not in set(final_order))
+        current_df = current_df[final_order]
 
     return MultiMergeResult(
         df=current_df,
