@@ -1,0 +1,194 @@
+"""Unit tests for merge_core."""
+
+from __future__ import annotations
+
+import gzip
+from io import BytesIO
+from pathlib import Path
+import sys
+import zipfile
+
+import pandas as pd
+import pytest
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+from merge_core import (
+    clean_output_stem,
+    list_excel_sheets,
+    load_file_bytes,
+    merge_tables,
+    normalize_key_series,
+    parse_fasta_bytes,
+    stack_tables,
+    suggest_key_pair,
+    to_zip_bytes,
+)
+
+
+def test_sample_files_auto_suggest_and_merge():
+    csv_bytes = (REPO_DIR / "Sample_data.csv").read_bytes()
+    fasta_bytes = (REPO_DIR / "Sample.fasta").read_bytes()
+
+    main_df, _ = load_file_bytes(csv_bytes, "Sample_data.csv")
+    lookup_df, _ = load_file_bytes(fasta_bytes, "Sample.fasta")
+
+    m_col, l_col, overlap, _pct = suggest_key_pair(main_df, lookup_df)
+    assert m_col == "protein_accession"
+    assert l_col == "accession"
+    assert overlap == 2
+
+    res = merge_tables(main_df, lookup_df, main_key=m_col, lookup_key=l_col, mode="enrich")
+    assert res.total_main_rows == 3
+    assert res.matched_rows == 2
+    assert res.unmatched_rows == 1
+    assert "accession" not in res.df.columns
+    assert "protein_accession" in res.df.columns
+    assert list(res.df["gene_name"].dropna()) == ["GENE1", "GENE2"]
+
+
+def test_fasta_parsing_uniprot_and_generic():
+    uniprot = (
+        b">sp|P00001|PROT_A Example protein A OS=Homo sapiens GN=GENE1 PE=1 SV=2\n"
+        b"MTEYKLV\n"
+    )
+    df_u = parse_fasta_bytes(uniprot)
+    assert df_u.loc[0, "accession"] == "P00001"
+    assert df_u.loc[0, "entry_name"] == "PROT_A"
+    assert df_u.loc[0, "protein_name"] == "Example protein A"
+    assert df_u.loc[0, "gene_name"] == "GENE1"
+    assert df_u.loc[0, "organism"] == "Homo sapiens"
+    assert df_u.loc[0, "seq_length"] == 7
+
+    generic = b">seq_1 custom header\nACGTACGT\n"
+    df_g = parse_fasta_bytes(generic)
+    assert df_g.loc[0, "accession"] == "seq_1"
+    assert "gene_name" not in df_g.columns
+    assert df_g.loc[0, "seq_length"] == 8
+
+
+def test_merge_modes_and_coalesced_keys():
+    main_df = pd.DataFrame({"id": ["A", "B"], "val": [1, 2]})
+    lookup_df = pd.DataFrame({"acc": ["B", "C"], "note": ["bee", "see"]})
+
+    enrich = merge_tables(main_df, lookup_df, "id", "acc", mode="enrich")
+    assert len(enrich.df) == 2
+    assert enrich.matched_rows == 1
+
+    matched = merge_tables(main_df, lookup_df, "id", "acc", mode="matched_only")
+    assert len(matched.df) == 1
+    assert matched.df.loc[0, "id"] == "B"
+
+    combine = merge_tables(main_df, lookup_df, "id", "acc", mode="combine_all")
+    assert len(combine.df) == 3
+    assert set(combine.df["id"]) == {"A", "B", "C"}
+    assert "acc" not in combine.df.columns
+
+    keep_lookup = merge_tables(main_df, lookup_df, "id", "acc", mode="keep_lookup")
+    assert len(keep_lookup.df) == 2
+    assert set(keep_lookup.df["id"]) == {"B", "C"}
+
+
+def test_duplicate_column_removal_and_fill_missing():
+    main_df = pd.DataFrame({"id": ["1", "2"], "gene": ["GENE1", None]})
+    lookup_df = pd.DataFrame({"id": ["1", "2"], "gene": ["OVERRIDE", "GENE2"], "score": [10, 20]})
+
+    # Default: remove duplicates and fill blanks
+    res_fill = merge_tables(main_df, lookup_df, "id", "id", remove_duplicate_cols=True, fill_missing=True)
+    assert list(res_fill.df.columns) == ["id", "gene", "score"]
+    assert res_fill.df.loc[0, "gene"] == "GENE1"
+    assert res_fill.df.loc[1, "gene"] == "GENE2"
+    assert res_fill.dropped_duplicate_cols == ["gene"]
+
+    # Remove duplicates without filling blanks
+    res_nofill = merge_tables(main_df, lookup_df, "id", "id", remove_duplicate_cols=True, fill_missing=False)
+    assert pd.isna(res_nofill.df.loc[1, "gene"])
+
+    # Opt-out: keep duplicate column with _added suffix
+    res_keep = merge_tables(main_df, lookup_df, "id", "id", remove_duplicate_cols=False)
+    assert "gene_added" in res_keep.df.columns
+
+
+def test_duplicate_lookup_key_strategies():
+    main_df = pd.DataFrame({"id": ["P1"]})
+    lookup_df = pd.DataFrame({"id": ["P1", "P1"], "tag": ["alpha", "beta"]})
+
+    res_first = merge_tables(main_df, lookup_df, "id", "id", duplicate_key_strategy="first")
+    assert len(res_first.df) == 1
+    assert res_first.df.loc[0, "tag"] == "alpha"
+    assert res_first.duplicate_lookup_keys == 1
+
+    res_comb = merge_tables(main_df, lookup_df, "id", "id", duplicate_key_strategy="combine")
+    assert len(res_comb.df) == 1
+    assert res_comb.df.loc[0, "tag"] == "alpha; beta"
+
+    res_exp = merge_tables(main_df, lookup_df, "id", "id", duplicate_key_strategy="expand")
+    assert len(res_exp.df) == 2
+
+
+def test_semicolon_matching_and_normalization():
+    s = normalize_key_series(pd.Series([" 123.0 ", "ABC", None]))
+    assert s.iloc[0] == "123"
+    assert s.iloc[1] == "abc"
+    assert pd.isna(s.iloc[2])
+
+    main_df = pd.DataFrame({"proteins": ["P1;P2", "P3"]})
+    lookup_df = pd.DataFrame({"acc": ["P1", "P2"], "name": ["Prot1", "Prot2"]})
+
+    res = merge_tables(main_df, lookup_df, "proteins", "acc", split_semicolon=True)
+    assert res.matched_rows == 1
+    assert res.df.loc[0, "name"] == "Prot1; Prot2"
+
+
+def test_multiformat_loading_and_stacking():
+    df_src = pd.DataFrame({"id": [1, 2], "val": ["a", "b"]})
+
+    # TSV
+    tsv_bytes = df_src.to_csv(index=False, sep="\t").encode("utf-8")
+    df_tsv, meta_tsv = load_file_bytes(tsv_bytes, "data.tsv")
+    assert meta_tsv["delimiter"] == "\t"
+    assert len(df_tsv) == 2
+
+    # Semicolon TXT
+    txt_bytes = b"id;val\n1;a\n2;b\n"
+    df_txt, meta_txt = load_file_bytes(txt_bytes, "data.txt")
+    assert meta_txt["delimiter"] == ";"
+    assert len(df_txt) == 2
+
+    # Gzipped CSV
+    gz_bytes = gzip.compress(df_src.to_csv(index=False).encode("utf-8"))
+    df_gz, meta_gz = load_file_bytes(gz_bytes, "data.csv.gz")
+    assert meta_gz["compressed"] is True
+    assert len(df_gz) == 2
+    assert clean_output_stem("data.csv.gz") == "data"
+
+    # Multi-sheet XLSX
+    xlsx_buf = BytesIO()
+    with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+        df_src.to_excel(writer, sheet_name="First", index=False)
+        df_src.iloc[:1].to_excel(writer, sheet_name="Second", index=False)
+    xlsx_bytes = xlsx_buf.getvalue()
+    assert list_excel_sheets(xlsx_bytes, "book.xlsx") == ["First", "Second"]
+    df_s2, _ = load_file_bytes(xlsx_bytes, "book.xlsx", sheet_name="Second")
+    assert len(df_s2) == 1
+
+    # JSON & Parquet
+    json_bytes = df_src.to_json(orient="records").encode("utf-8")
+    df_json, _ = load_file_bytes(json_bytes, "data.json")
+    assert len(df_json) == 2
+
+    pq_buf = BytesIO()
+    df_src.to_parquet(pq_buf, index=False)
+    df_pq, _ = load_file_bytes(pq_buf.getvalue(), "data.parquet")
+    assert len(df_pq) == 2
+
+    # Stacking & ZIP
+    stacked = stack_tables({"f1.csv": df_src, "f2.csv": df_src}, add_source_col=True, drop_exact_duplicates=True)
+    assert len(stacked) == 2
+    assert "source_file" in stacked.columns
+
+    zbytes = to_zip_bytes({"a.txt": b"hello"})
+    with zipfile.ZipFile(BytesIO(zbytes)) as zf:
+        assert zf.namelist() == ["a.txt"]
