@@ -3,3 +3,4 @@ pandas
 openpyxl
 biopython
 xlrd
+pyarrow
