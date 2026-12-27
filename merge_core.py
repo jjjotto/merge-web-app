@@ -581,6 +581,111 @@ def merge_tables(
     )
 
 
+@dataclass
+class MergeStepSummary:
+    """Per-file summary when sequentially merging multiple tables."""
+
+    filename: str
+    left_key: str
+    right_key: str
+    matched_rows: int
+    unmatched_rows: int
+    match_rate_pct: float
+    duplicate_lookup_keys: int
+    dropped_duplicate_cols: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MultiMergeResult:
+    """Container for sequential multi-file merge output and per-file summaries."""
+
+    df: pd.DataFrame
+    base_filename: str
+    total_base_rows: int
+    final_rows: int
+    steps: list[MergeStepSummary] = field(default_factory=list)
+    all_dropped_duplicate_cols: list[str] = field(default_factory=list)
+    match_status: pd.Series = field(default_factory=lambda: pd.Series(dtype="object"))
+
+
+def merge_multiple_tables(
+    tables: list[tuple[str, pd.DataFrame]],
+    key_overrides: dict[str, tuple[str, str]] | None = None,
+    mode: str = "enrich",
+    remove_duplicate_cols: bool = True,
+    fill_missing: bool = True,
+    duplicate_key_strategy: str = "first",
+    ignore_case: bool = True,
+    trim_spaces: bool = True,
+    split_semicolon: bool = False,
+) -> MultiMergeResult:
+    """Sequentially merge 2+ tables into one combined DataFrame using auto-detected or overridden keys."""
+    if len(tables) < 2:
+        raise ValueError("At least 2 tables are required to merge.")
+
+    overrides = key_overrides or {}
+    base_name, current_df = tables[0]
+    total_base_rows = len(current_df)
+    steps: list[MergeStepSummary] = []
+    all_dropped: list[str] = []
+    last_status = pd.Series("Matched", index=current_df.index, dtype="object")
+
+    for next_name, next_df in tables[1:]:
+        override = overrides.get(next_name)
+        if (
+            override is not None
+            and override[0] in current_df.columns
+            and override[1] in next_df.columns
+        ):
+            left_key, right_key = override
+        else:
+            s_left, s_right, _ov, _pct = suggest_key_pair(current_df, next_df)
+            left_key = s_left or str(current_df.columns[0])
+            right_key = s_right or str(next_df.columns[0])
+
+        step_res = merge_tables(
+            main_df=current_df,
+            lookup_df=next_df,
+            main_key=left_key,
+            lookup_key=right_key,
+            mode=mode,
+            lookup_cols=None,
+            remove_duplicate_cols=remove_duplicate_cols,
+            fill_missing=fill_missing,
+            duplicate_key_strategy=duplicate_key_strategy,
+            ignore_case=ignore_case,
+            trim_spaces=trim_spaces,
+            split_semicolon=split_semicolon,
+        )
+        steps.append(
+            MergeStepSummary(
+                filename=next_name,
+                left_key=left_key,
+                right_key=right_key,
+                matched_rows=step_res.matched_rows,
+                unmatched_rows=step_res.unmatched_rows,
+                match_rate_pct=step_res.match_rate_pct,
+                duplicate_lookup_keys=step_res.duplicate_lookup_keys,
+                dropped_duplicate_cols=step_res.dropped_duplicate_cols,
+            )
+        )
+        for col in step_res.dropped_duplicate_cols:
+            if col not in all_dropped:
+                all_dropped.append(col)
+        current_df = step_res.df
+        last_status = step_res.match_status
+
+    return MultiMergeResult(
+        df=current_df,
+        base_filename=base_name,
+        total_base_rows=total_base_rows,
+        final_rows=len(current_df),
+        steps=steps,
+        all_dropped_duplicate_cols=all_dropped,
+        match_status=last_status,
+    )
+
+
 def stack_tables(
     dfs: dict[str, pd.DataFrame],
     add_source_col: bool = True,

@@ -19,6 +19,7 @@ from merge_core import (
     clean_output_stem,
     list_excel_sheets,
     load_file_bytes,
+    merge_multiple_tables,
     merge_tables,
     normalize_key_series,
     parse_fasta_bytes,
@@ -192,3 +193,31 @@ def test_multiformat_loading_and_stacking():
     zbytes = to_zip_bytes({"a.txt": b"hello"})
     with zipfile.ZipFile(BytesIO(zbytes)) as zf:
         assert zf.namelist() == ["a.txt"]
+
+
+def test_merge_multiple_tables_and_overrides():
+    df1 = pd.DataFrame({"protein_accession": ["P00001", "P00002", "P00003"], "score": [95.3, 88.1, 45.2]})
+    df2 = pd.DataFrame({"accession": ["P00001", "P00002"], "score": [99.9, 88.1], "cohort": ["A", "B"]})
+    fasta_bytes = (REPO_DIR / "Sample.fasta").read_bytes()
+    df3, _ = load_file_bytes(fasta_bytes, "Sample.fasta")
+
+    res = merge_multiple_tables(
+        [("run1.csv", df1), ("run2.csv", df2), ("Sample.fasta", df3)],
+        mode="enrich",
+    )
+    assert res.total_base_rows == 3
+    assert res.final_rows == 3
+    assert len(res.steps) == 2
+    assert "cohort" in res.df.columns
+    assert "gene_name" in res.df.columns
+    # Duplicate column 'score' removed by default
+    assert "score_added" not in res.df.columns
+    assert "score" in res.all_dropped_duplicate_cols
+
+    # Verify explicit key_overrides are respected
+    res_ov = merge_multiple_tables(
+        [("run1.csv", df1), ("run2.csv", df2)],
+        key_overrides={"run2.csv": ("protein_accession", "accession")},
+    )
+    assert res_ov.steps[0].left_key == "protein_accession"
+    assert res_ov.steps[0].right_key == "accession"

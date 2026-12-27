@@ -12,10 +12,12 @@ from merge_core import (
     MERGE_MODE_BY_LABEL,
     MERGE_MODES,
     MergeResult,
+    MultiMergeResult,
     SUPPORTED_EXTENSIONS,
     clean_output_stem,
     list_excel_sheets,
     load_file_bytes,
+    merge_multiple_tables,
     merge_tables,
     stack_tables,
     suggest_key_pair,
@@ -175,7 +177,6 @@ def _cached_merge(
     )
     key = (main_cache_key, lookup_cache_key, param_key, is_preview)
     if key not in merge_cache:
-        # Keep cache bounded
         if len(merge_cache) >= 24:
             merge_cache.clear()
         src_df = main_df.head(PREVIEW_SAMPLE_ROWS) if is_preview else main_df
@@ -183,7 +184,323 @@ def _cached_merge(
     return merge_cache[key]
 
 
-def _render_single_merge(
+def _cached_multi_merge(
+    entries: list[tuple[str, pd.DataFrame, Any]],
+    key_overrides: dict[str, tuple[str, str]],
+    merge_params: dict[str, Any],
+    is_preview: bool,
+) -> MultiMergeResult:
+    cache: dict[tuple[Any, ...], MultiMergeResult] = st.session_state.setdefault(
+        "_multi_merge_cache", {}
+    )
+    file_keys = tuple((name, ckey) for name, _df, ckey in entries)
+    override_key = tuple(sorted(key_overrides.items()))
+    param_key = tuple(sorted(merge_params.items()))
+    cache_key = (file_keys, override_key, param_key, is_preview)
+    if cache_key not in cache:
+        if len(cache) >= 24:
+            cache.clear()
+        tables: list[tuple[str, pd.DataFrame]] = []
+        for idx, (name, df, _ckey) in enumerate(entries):
+            if idx == 0 and is_preview:
+                tables.append((name, df.head(PREVIEW_SAMPLE_ROWS)))
+            else:
+                tables.append((name, df))
+        cache[cache_key] = merge_multiple_tables(
+            tables=tables,
+            key_overrides=key_overrides,
+            **merge_params,
+        )
+    return cache[cache_key]
+
+
+def _render_matching_options(key_prefix: str) -> tuple[bool, bool, bool, bool, str]:
+    remove_dup_cols = True
+    fill_missing = True
+    ignore_case = True
+    split_semicolon = False
+    dup_strategy = "first"
+
+    with st.expander("Matching & duplicate options (optional)", expanded=False):
+        o1, o2 = st.columns(2)
+        with o1:
+            remove_dup_cols = st.checkbox(
+                "Remove duplicate columns automatically",
+                value=True,
+                help="Avoids creating duplicate `_added` columns when files share a column name.",
+                key=f"{key_prefix}_dedup_cols",
+            )
+            fill_missing = st.checkbox(
+                "Fill blank cells in main file from added file",
+                value=True,
+                disabled=not remove_dup_cols,
+                key=f"{key_prefix}_fill_missing",
+            )
+            ignore_case = st.checkbox(
+                "Ignore capitalization & extra spaces when matching",
+                value=True,
+                key=f"{key_prefix}_ignore_case",
+            )
+        with o2:
+            split_semicolon = st.checkbox(
+                "Match semicolon-separated IDs (e.g. P00001;P00002)",
+                value=False,
+                key=f"{key_prefix}_semi",
+            )
+            dup_choice = st.radio(
+                "If an added file has duplicate IDs:",
+                options=[
+                    "Keep first match",
+                    "Combine values with '; '",
+                    "Keep all matches (adds extra rows)",
+                ],
+                index=0,
+                key=f"{key_prefix}_dup_strat",
+            )
+            dup_strategy = {
+                "Keep first match": "first",
+                "Combine values with '; '": "combine",
+                "Keep all matches (adds extra rows)": "expand",
+            }[dup_choice]
+
+    return remove_dup_cols, fill_missing, ignore_case, split_semicolon, dup_strategy
+
+
+def _render_unified_merge(
+    custom_delim: str | None,
+    header_row: int,
+    custom_enc: str | None,
+) -> None:
+    st.subheader("1. Upload your files")
+    uploads = st.file_uploader(
+        "Upload 2 or more files to merge into one (Excel, CSV, TSV, TXT, FASTA, JSON, Parquet, GZ)",
+        type=SUPPORTED_EXTENSIONS,
+        accept_multiple_files=True,
+        key="unified_uploads",
+    )
+
+    entries: list[tuple[str, pd.DataFrame, Any]] = []
+    if uploads:
+        st.session_state["use_sample_files"] = False
+        _prune_caches({_file_uid(u) for u in uploads})
+        for i, up in enumerate(uploads):
+            res = _read_uploaded(up, custom_delim, header_row, custom_enc, f"uni_sheet_{i}")
+            if res is not None:
+                entries.append((up.name, res[0], res[2]))
+    elif st.session_state.get("use_sample_files"):
+        sample_csv = APP_DIR / "Sample_data.csv"
+        sample_fasta = APP_DIR / "Sample.fasta"
+        if sample_csv.exists() and sample_fasta.exists():
+            sc_df, _ = load_file_bytes(sample_csv.read_bytes(), "Sample_data.csv")
+            sf_df, _ = load_file_bytes(sample_fasta.read_bytes(), "Sample.fasta")
+            entries = [
+                ("Sample_data.csv", sc_df, ("sample", "Sample_data.csv")),
+                ("Sample.fasta", sf_df, ("sample", "Sample.fasta")),
+            ]
+            st.success("Loaded built-in sample files (`Sample_data.csv` + `Sample.fasta`).")
+
+    if len(entries) < 2:
+        if len(entries) == 1:
+            st.info("Upload at least one more file above to merge them together.")
+        else:
+            st.info(
+                "Drop 2 or more files above to combine them into one file — "
+                "or click **Try with sample files** at the top."
+            )
+        return
+
+    st.divider()
+    st.subheader("2. Merged result")
+
+    file_names = [name for name, _df, _k in entries]
+    mode_labels = [label for _code, label, _help, _how in MERGE_MODES]
+
+    c1, c2 = st.columns([1, 1.6])
+    with c1:
+        base_choice = st.selectbox(
+            "Starting file",
+            options=file_names,
+            index=0,
+            key="uni_base_file",
+        )
+    with c2:
+        mode_label = st.selectbox(
+            "How to combine rows",
+            options=mode_labels,
+            index=0,
+            key="uni_mode",
+        )
+    mode_code = MERGE_MODE_BY_LABEL[mode_label]
+
+    base_idx = file_names.index(base_choice)
+    ordered_entries = [entries[base_idx]] + [e for i, e in enumerate(entries) if i != base_idx]
+
+    remove_dup_cols, fill_missing, ignore_case, split_semicolon, dup_strategy = (
+        _render_matching_options("uni")
+    )
+
+    merge_params: dict[str, Any] = {
+        "mode": mode_code,
+        "remove_duplicate_cols": remove_dup_cols,
+        "fill_missing": fill_missing,
+        "duplicate_key_strategy": dup_strategy,
+        "ignore_case": ignore_case,
+        "trim_spaces": True,
+        "split_semicolon": split_semicolon,
+    }
+
+    # Read any previously selected per-step key overrides from session_state
+    key_overrides: dict[str, tuple[str, str]] = {}
+    for step_idx, (fname, _df, _k) in enumerate(ordered_entries[1:]):
+        lk = st.session_state.get(f"uni_lkey_{step_idx}_{fname}")
+        rk = st.session_state.get(f"uni_rkey_{step_idx}_{fname}")
+        if lk and rk:
+            key_overrides[fname] = (lk, rk)
+
+    base_df = ordered_entries[0][1]
+    is_large = len(base_df) > FAST_PREVIEW_THRESHOLD
+    preview_res = _cached_multi_merge(
+        entries=ordered_entries,
+        key_overrides=key_overrides,
+        merge_params=merge_params,
+        is_preview=is_large,
+    )
+
+    # Show compact per-step auto-match breakdown
+    step_notes = [
+        f"`{s.filename}` (`{s.left_key}` ↔ `{s.right_key}`, {s.matched_rows:,} matched / {s.match_rate_pct:.1f}%)"
+        for s in preview_res.steps
+    ]
+    st.caption("Auto-matched: " + " • ".join(step_notes))
+
+    if is_large:
+        st.caption(
+            f"Fast preview mode: showing stats & preview for the first "
+            f"{PREVIEW_SAMPLE_ROWS:,} of {len(base_df):,} rows. "
+            "The full dataset is merged when you prepare your download."
+        )
+
+    last_step = preview_res.steps[-1]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Files merged", f"{len(ordered_entries)}")
+    m2.metric("Output rows" + (" (preview)" if is_large else ""), f"{preview_res.final_rows:,}")
+    m3.metric("Output columns", f"{len(preview_res.df.columns):,}")
+    m4.metric("Match rate", f"{last_step.match_rate_pct:.1f}%")
+
+    info_notes: list[str] = []
+    if preview_res.all_dropped_duplicate_cols:
+        info_notes.append(
+            "Removed duplicate columns: "
+            + ", ".join(f"`{c}`" for c in preview_res.all_dropped_duplicate_cols)
+        )
+    dup_steps = [s for s in preview_res.steps if s.duplicate_lookup_keys > 0]
+    if dup_steps:
+        info_notes.append(
+            "Duplicate IDs found in "
+            + ", ".join(f"`{s.filename}` ({s.duplicate_lookup_keys})" for s in dup_steps)
+            + f" (handled via **{dup_strategy}**)."
+        )
+    if info_notes:
+        st.info(" • ".join(info_notes))
+
+    # Optional per-file match column override expander
+    with st.expander("Match columns per file (auto-detected — adjust if needed)", expanded=False):
+        available_cols = list(base_df.columns)
+        for step_idx, ((fname, fdf, _k), step_sum) in enumerate(
+            zip(ordered_entries[1:], preview_res.steps)
+        ):
+            r_cols = list(fdf.columns)
+            l_idx = available_cols.index(step_sum.left_key) if step_sum.left_key in available_cols else 0
+            r_idx = r_cols.index(step_sum.right_key) if step_sum.right_key in r_cols else 0
+            kc1, kc2 = st.columns(2)
+            with kc1:
+                st.selectbox(
+                    f"Existing column to match with `{fname}`",
+                    options=available_cols,
+                    index=l_idx,
+                    key=f"uni_lkey_{step_idx}_{fname}",
+                )
+            with kc2:
+                st.selectbox(
+                    f"Match column in `{fname}`",
+                    options=r_cols,
+                    index=r_idx,
+                    key=f"uni_rkey_{step_idx}_{fname}",
+                )
+            for c in r_cols:
+                if c not in available_cols and c != step_sum.right_key:
+                    available_cols.append(c)
+
+    preview_out_df = preview_res.df
+    drop_cols: list[str] = []
+    renames: dict[str, str] = {}
+    with st.expander("Drop or rename final columns (optional)", expanded=False):
+        drop_cols = st.multiselect(
+            "Drop columns from final output",
+            options=list(preview_out_df.columns),
+            default=[],
+            key="uni_drop_final",
+        )
+        if drop_cols:
+            preview_out_df = preview_out_df.drop(columns=drop_cols)
+        if st.checkbox("Rename columns", key="uni_rename_toggle"):
+            for col in preview_out_df.columns:
+                new_col = st.text_input(
+                    f"Rename `{col}`",
+                    value=col,
+                    key=f"uni_rename_{col}",
+                )
+                if new_col.strip() and new_col != col:
+                    renames[col] = new_col.strip()
+            if renames:
+                preview_out_df = preview_out_df.rename(columns=renames)
+
+    filter_choice = st.radio(
+        "Preview rows",
+        options=["All rows", "Matched only", "Unmatched only"],
+        horizontal=True,
+        key="uni_filter",
+    )
+    filtered_df = preview_out_df
+    if filter_choice == "Matched only":
+        filtered_df = preview_out_df[preview_res.match_status == "Matched"]
+    elif filter_choice == "Unmatched only":
+        filtered_df = preview_out_df[preview_res.match_status != "Matched"]
+
+    st.dataframe(filtered_df.head(100), use_container_width=True)
+    if len(filtered_df) > 100:
+        st.caption(f"Showing first 100 of {len(filtered_df):,} preview rows.")
+
+    def _build_full_output() -> pd.DataFrame:
+        full_res = _cached_multi_merge(
+            entries=ordered_entries,
+            key_overrides=key_overrides,
+            merge_params=merge_params,
+            is_preview=False,
+        )
+        df_final = full_res.df
+        if drop_cols:
+            df_final = df_final.drop(columns=[c for c in drop_cols if c in df_final.columns])
+        if renames:
+            df_final = df_final.rename(columns=renames)
+        return df_final
+
+    dl_sig = (
+        tuple((n, k) for n, _d, k in ordered_entries),
+        tuple(sorted(key_overrides.items())),
+        tuple(sorted(merge_params.items())),
+        tuple(drop_cols),
+        tuple(sorted(renames.items())),
+    )
+    _render_lazy_download(
+        stem="merged_files",
+        key_prefix="uni_dl",
+        build_df_fn=_build_full_output,
+        cache_signature=dl_sig,
+    )
+
+
+def _render_single_annotation(
     tname: str,
     tdf: pd.DataFrame,
     main_cache_key: Any,
@@ -242,58 +559,12 @@ def _render_single_merge(
             f"({overlap_count} overlapping sample values, ~{overlap_pct}%)."
         )
 
-    # Defaults: duplicate column removal ON, fill blanks ON, no jargon required
-    remove_dup_cols = True
-    fill_missing = True
-    ignore_case = True
-    trim_spaces = True
-    split_semicolon = False
-    dup_strategy = "first"
-
-    with st.expander("Matching & duplicate options (optional)", expanded=False):
-        o1, o2 = st.columns(2)
-        with o1:
-            remove_dup_cols = st.checkbox(
-                "Remove duplicate columns automatically",
-                value=True,
-                help="Avoids creating duplicate `_added` columns when both files share a column name.",
-                key=f"dedup_cols_{idx}_{tname}",
-            )
-            fill_missing = st.checkbox(
-                "Fill blank cells in main file from added file",
-                value=True,
-                disabled=not remove_dup_cols,
-                key=f"fill_missing_{idx}_{tname}",
-            )
-            ignore_case = st.checkbox(
-                "Ignore capitalization & extra spaces when matching",
-                value=True,
-                key=f"ignore_case_{idx}_{tname}",
-            )
-        with o2:
-            split_semicolon = st.checkbox(
-                "Match semicolon-separated IDs (e.g. P00001;P00002)",
-                value=False,
-                key=f"semi_{idx}_{tname}",
-            )
-            dup_choice = st.radio(
-                "If the added file has duplicate IDs:",
-                options=[
-                    "Keep first match",
-                    "Combine values with '; '",
-                    "Keep all matches (adds extra rows)",
-                ],
-                index=0,
-                key=f"dup_strat_{idx}_{tname}",
-            )
-            dup_strategy = {
-                "Keep first match": "first",
-                "Combine values with '; '": "combine",
-                "Keep all matches (adds extra rows)": "expand",
-            }[dup_choice]
+    remove_dup_cols, fill_missing, ignore_case, split_semicolon, dup_strategy = (
+        _render_matching_options(f"ann_{idx}_{tname}")
+    )
 
     selected_lookup_cols: list[str] | None = None
-    with st.expander("Customize output columns (optional)", expanded=False):
+    with st.expander("Customize annotation columns (optional)", expanded=False):
         selected_lookup_cols = st.multiselect(
             f"Columns to bring in from {lookup_name}",
             options=lookup_cols,
@@ -310,7 +581,7 @@ def _render_single_merge(
         "fill_missing": fill_missing,
         "duplicate_key_strategy": dup_strategy,
         "ignore_case": ignore_case,
-        "trim_spaces": trim_spaces,
+        "trim_spaces": True,
         "split_semicolon": split_semicolon,
     }
 
@@ -407,7 +678,7 @@ def _render_single_merge(
             df_final = df_final.rename(columns=renames)
         return df_final
 
-    stem = f"merged_{clean_output_stem(tname)}"
+    stem = f"annotated_{clean_output_stem(tname)}"
     dl_sig = (
         main_cache_key,
         lookup_cache_key,
@@ -428,114 +699,24 @@ def _render_single_merge(
     }
 
 
-def main() -> None:
-    head_col, btn_col = st.columns([4, 1])
-    with head_col:
-        st.title("Universal File Merger")
-        st.caption(
-            "Combine Excel, CSV, TSV, TXT, FASTA, JSON, or Parquet files in seconds — "
-            "automatic matching, plain-English options, and duplicate columns removed by default."
-        )
-    with btn_col:
-        st.write("")
-        if st.button("Try with sample files", use_container_width=True):
-            st.session_state["use_sample_files"] = True
-
-    workflow = st.radio(
-        "What would you like to do?",
-        options=[
-            "Add matching columns to files",
-            "Stack files together (combine rows)",
-        ],
-        horizontal=True,
-    )
-
-    with st.expander("Advanced file reading options (optional)", expanded=False):
-        a1, a2, a3 = st.columns(3)
-        with a1:
-            delim_choice = st.selectbox(
-                "Delimiter (CSV/TXT)",
-                options=["Auto-detect", "Comma (,)", "Tab (\\t)", "Semicolon (;)", "Pipe (|)"],
-                index=0,
-            )
-            custom_delim = {
-                "Auto-detect": None,
-                "Comma (,)": ",",
-                "Tab (\\t)": "\t",
-                "Semicolon (;)": ";",
-                "Pipe (|)": "|",
-            }[delim_choice]
-        with a2:
-            header_row = int(
-                st.number_input("Header row (0 = first row)", min_value=0, value=0, step=1)
-            )
-        with a3:
-            enc_choice = st.selectbox(
-                "Text encoding",
-                options=["Auto-detect", "utf-8", "utf-8-sig", "cp1252", "latin-1"],
-                index=0,
-            )
-            custom_enc = None if enc_choice == "Auto-detect" else enc_choice
-
-    if workflow == "Stack files together (combine rows)":
-        st.subheader("1. Upload files to stack")
-        stack_uploads = st.file_uploader(
-            "Upload 2 or more files (any supported format)",
-            type=SUPPORTED_EXTENSIONS,
-            accept_multiple_files=True,
-            key="stack_uploads",
-        )
-        if not stack_uploads:
-            st.info("Upload two or more files above to combine their rows into one file.")
-            return
-
-        _prune_caches({_file_uid(u) for u in stack_uploads})
-        loaded_stack: dict[str, pd.DataFrame] = {}
-        stack_keys: list[Any] = []
-        for i, up in enumerate(stack_uploads):
-            res = _read_uploaded(up, custom_delim, header_row, custom_enc, f"stack_sheet_{i}")
-            if res is not None:
-                loaded_stack[up.name] = res[0]
-                stack_keys.append(res[2])
-
-        if not loaded_stack:
-            return
-
-        s1, s2 = st.columns(2)
-        with s1:
-            add_source = st.checkbox("Add a 'source_file' column", value=True)
-        with s2:
-            drop_dups = st.checkbox("Remove exact duplicate rows", value=False)
-
-        stacked_df = stack_tables(
-            loaded_stack,
-            add_source_col=add_source,
-            drop_exact_duplicates=drop_dups,
-        )
-        st.metric("Combined rows", f"{len(stacked_df):,}")
-        st.dataframe(stacked_df.head(100), use_container_width=True)
-        _render_lazy_download(
-            stem="stacked_files",
-            key_prefix="stack_dl",
-            build_df_fn=lambda: stacked_df,
-            cache_signature=(tuple(stack_keys), add_source, drop_dups),
-        )
-        return
-
-    # --- Add matching columns workflow ---
-    st.subheader("1. Upload your files")
+def _render_annotate_workflow(
+    custom_delim: str | None,
+    header_row: int,
+    custom_enc: str | None,
+) -> None:
+    st.subheader("1. Upload files to annotate")
     up_left, up_right = st.columns(2)
 
     with up_left:
         main_uploads = st.file_uploader(
-            "Main file(s) to keep & enrich",
+            "File(s) to annotate (each gets its own output)",
             type=SUPPORTED_EXTENSIONS,
             accept_multiple_files=True,
             key="main_uploads",
         )
     with up_right:
         lookup_upload = st.file_uploader(
-            "File with details to add",
+            "Annotation / reference file (e.g. FASTA or lookup table)",
             type=SUPPORTED_EXTENSIONS,
             accept_multiple_files=False,
             key="lookup_upload",
@@ -578,18 +759,18 @@ def main() -> None:
 
     if not main_entries or lookup_df is None or lookup_name is None:
         st.info(
-            "Upload your main file(s) on the left and the file with extra details on the right "
+            "Upload your file(s) to annotate on the left and your annotation/reference file on the right "
             "— or click **Try with sample files** above."
         )
         return
 
     st.divider()
-    st.subheader("2. Merged result")
+    st.subheader("2. Annotated result")
 
     export_jobs: list[dict[str, Any]] = []
     if len(main_entries) == 1:
         tname, tdf, mkey = main_entries[0]
-        job = _render_single_merge(
+        job = _render_single_annotation(
             tname, tdf, mkey, lookup_name, lookup_df, lookup_cache_key, idx=0
         )
         if job is not None:
@@ -598,7 +779,7 @@ def main() -> None:
         tabs = st.tabs([name for name, _df, _k in main_entries])
         for idx, (tab, (tname, tdf, mkey)) in enumerate(zip(tabs, main_entries)):
             with tab:
-                job = _render_single_merge(
+                job = _render_single_annotation(
                     tname, tdf, mkey, lookup_name, lookup_df, lookup_cache_key, idx=idx
                 )
                 if job is not None:
@@ -606,7 +787,7 @@ def main() -> None:
 
     if len(export_jobs) > 1:
         st.divider()
-        st.subheader("Download all merged files as ZIP")
+        st.subheader("Download all annotated files as ZIP")
         zip_cache: dict[str, tuple[Any, bytes]] = st.session_state.setdefault("_zip_cache", {})
         all_sig = tuple(j["sig"] for j in export_jobs)
         z1, z2 = st.columns(2)
@@ -618,7 +799,7 @@ def main() -> None:
                         all_sig,
                         to_zip_bytes(
                             {
-                                f"merged_{clean_output_stem(j['name'])}.xlsx": to_excel_bytes(
+                                f"annotated_{clean_output_stem(j['name'])}.xlsx": to_excel_bytes(
                                     j["build_fn"]()
                                 )
                                 for j in export_jobs
@@ -630,7 +811,7 @@ def main() -> None:
                 st.download_button(
                     "Download all as Excel (.zip)",
                     data=cached_xlsx[1],
-                    file_name="merged_excel_files.zip",
+                    file_name="annotated_excel_files.zip",
                     mime="application/zip",
                     key="dl_zip_xlsx",
                     use_container_width=True,
@@ -643,7 +824,7 @@ def main() -> None:
                         all_sig,
                         to_zip_bytes(
                             {
-                                f"merged_{clean_output_stem(j['name'])}.csv": to_csv_bytes(
+                                f"annotated_{clean_output_stem(j['name'])}.csv": to_csv_bytes(
                                     j["build_fn"]()
                                 )
                                 for j in export_jobs
@@ -655,11 +836,110 @@ def main() -> None:
                 st.download_button(
                     "Download all as CSV (.zip)",
                     data=cached_csv[1],
-                    file_name="merged_csv_files.zip",
+                    file_name="annotated_csv_files.zip",
                     mime="application/zip",
                     key="dl_zip_csv",
                     use_container_width=True,
                 )
+
+
+def main() -> None:
+    head_col, btn_col = st.columns([4, 1])
+    with head_col:
+        st.title("Universal File Merger")
+        st.caption(
+            "Combine Excel, CSV, TSV, TXT, FASTA, JSON, or Parquet files in seconds — "
+            "automatic matching, plain-English options, and duplicate columns removed by default."
+        )
+    with btn_col:
+        st.write("")
+        if st.button("Try with sample files", use_container_width=True):
+            st.session_state["use_sample_files"] = True
+
+    workflow = st.radio(
+        "What would you like to do?",
+        options=[
+            "Add matching columns to file (default)",
+            "Annotate File(s)",
+            "Stack files together (combine rows)",
+        ],
+        horizontal=True,
+    )
+
+    with st.expander("Advanced file reading options (optional)", expanded=False):
+        a1, a2, a3 = st.columns(3)
+        with a1:
+            delim_choice = st.selectbox(
+                "Delimiter (CSV/TXT)",
+                options=["Auto-detect", "Comma (,)", "Tab (\\t)", "Semicolon (;)", "Pipe (|)"],
+                index=0,
+            )
+            custom_delim = {
+                "Auto-detect": None,
+                "Comma (,)": ",",
+                "Tab (\\t)": "\t",
+                "Semicolon (;)": ";",
+                "Pipe (|)": "|",
+            }[delim_choice]
+        with a2:
+            header_row = int(
+                st.number_input("Header row (0 = first row)", min_value=0, value=0, step=1)
+            )
+        with a3:
+            enc_choice = st.selectbox(
+                "Text encoding",
+                options=["Auto-detect", "utf-8", "utf-8-sig", "cp1252", "latin-1"],
+                index=0,
+            )
+            custom_enc = None if enc_choice == "Auto-detect" else enc_choice
+
+    if workflow == "Add matching columns to file (default)":
+        _render_unified_merge(custom_delim, header_row, custom_enc)
+    elif workflow == "Annotate File(s)":
+        _render_annotate_workflow(custom_delim, header_row, custom_enc)
+    else:
+        st.subheader("1. Upload files to stack")
+        stack_uploads = st.file_uploader(
+            "Upload 2 or more files (any supported format)",
+            type=SUPPORTED_EXTENSIONS,
+            accept_multiple_files=True,
+            key="stack_uploads",
+        )
+        if not stack_uploads:
+            st.info("Upload two or more files above to combine their rows into one file.")
+            return
+
+        _prune_caches({_file_uid(u) for u in stack_uploads})
+        loaded_stack: dict[str, pd.DataFrame] = {}
+        stack_keys: list[Any] = []
+        for i, up in enumerate(stack_uploads):
+            res = _read_uploaded(up, custom_delim, header_row, custom_enc, f"stack_sheet_{i}")
+            if res is not None:
+                loaded_stack[up.name] = res[0]
+                stack_keys.append(res[2])
+
+        if not loaded_stack:
+            return
+
+        s1, s2 = st.columns(2)
+        with s1:
+            add_source = st.checkbox("Add a 'source_file' column", value=True)
+        with s2:
+            drop_dups = st.checkbox("Remove exact duplicate rows", value=False)
+
+        stacked_df = stack_tables(
+            loaded_stack,
+            add_source_col=add_source,
+            drop_exact_duplicates=drop_dups,
+        )
+        st.metric("Combined rows", f"{len(stacked_df):,}")
+        st.dataframe(stacked_df.head(100), use_container_width=True)
+        _render_lazy_download(
+            stem="stacked_files",
+            key_prefix="stack_dl",
+            build_df_fn=lambda: stacked_df,
+            cache_signature=(tuple(stack_keys), add_source, drop_dups),
+        )
 
 
 if __name__ == "__main__":
