@@ -24,9 +24,12 @@ from merge_core import (
     merge_tables,
     normalize_key_series,
     parse_fasta_bytes,
+    reorder_merged_columns,
     stack_tables,
     suggest_key_pair,
+    to_excel_bytes,
     to_zip_bytes,
+    unique_file_labels,
 )
 
 
@@ -332,3 +335,136 @@ def test_classify_shared_columns_and_per_file_merge():
         "Description",
         "MW in kDa",
     ] + expected_tail
+
+
+def test_unique_file_labels_shortening():
+    names = [
+        "automatic_20261222_1_runA_20261222_PD0.xlsx",
+        "automatic_20261222_2_runB_20261222_PD0.xlsx",
+        "automatic_20261222_3_runC_20261222_PD0.xlsx",
+    ]
+    assert unique_file_labels(names, shorten=False) == [
+        "automatic_20261222_1_runA_20261222_PD0",
+        "automatic_20261222_2_runB_20261222_PD0",
+        "automatic_20261222_3_runC_20261222_PD0",
+    ]
+    assert unique_file_labels(names, shorten=True) == [
+        "1_runA",
+        "2_runB",
+        "3_runC",
+    ]
+
+    # Safety fallback when stripping would leave empty/colliding names
+    identical = ["prefix_same_suffix.xlsx", "prefix_same_suffix.xlsx"]
+    assert unique_file_labels(identical, shorten=True) == [
+        "prefix_same_suffix",
+        "prefix_same_suffix_2",
+    ]
+
+    # Short prefix (< 6 chars) is kept intact
+    short_names = ["run_a.xlsx", "run_b.xlsx"]
+    assert unique_file_labels(short_names, shorten=True) == ["run_a", "run_b"]
+
+
+def test_reorder_merged_columns_metric_and_file_grouping():
+    df = pd.DataFrame(
+        {
+            "Accession": ["P1"],
+            "Description": ["Prot 1"],
+            "MW in kDa": [40.0],
+            "# Peptides (r1)": [10],
+            "% Coverage (r1)": [50],
+            "# Peptides (r2)": [12],
+            "% Coverage (r2)": [55],
+        }
+    )
+    by_metric = reorder_merged_columns(
+        df,
+        shared_col_order=["MW in kDa", "Description"],
+        per_file_col_order=["% Coverage", "# Peptides"],
+        file_labels=["r1", "r2"],
+        group_by="metric",
+    )
+    assert list(by_metric.columns) == [
+        "Accession",
+        "MW in kDa",
+        "Description",
+        "% Coverage (r1)",
+        "% Coverage (r2)",
+        "# Peptides (r1)",
+        "# Peptides (r2)",
+    ]
+
+    by_file = reorder_merged_columns(
+        df,
+        shared_col_order=["Description", "MW in kDa"],
+        per_file_col_order=["# Peptides", "% Coverage"],
+        file_labels=["r2", "r1"],
+        group_by="file",
+    )
+    assert list(by_file.columns) == [
+        "Accession",
+        "Description",
+        "MW in kDa",
+        "# Peptides (r2)",
+        "% Coverage (r2)",
+        "# Peptides (r1)",
+        "% Coverage (r1)",
+    ]
+
+
+def test_fast_xlsx_io_round_trip_and_header_row():
+    df = pd.DataFrame(
+        {
+            "Accession": ["P1", "P2", "P3"],
+            "MW": [41.8, None, 628.7],
+            "Label": ["Actin", "MissingMW", None],
+            "Count": [10, 20, 30],
+        }
+    )
+    raw = to_excel_bytes(df)
+    loaded, meta = load_file_bytes(raw, "roundtrip.xlsx")
+    assert meta["format"] == "xlsx"
+    assert loaded.shape == df.shape
+    assert list(loaded.columns) == list(df.columns)
+    assert loaded.loc[0, "Accession"] == "P1"
+    assert pd.isna(loaded.loc[1, "MW"])
+    assert pd.isna(loaded.loc[2, "Label"])
+    assert float(loaded.loc[0, "MW"]) == pytest.approx(41.8)
+    assert int(loaded.loc[2, "Count"]) == 30
+
+    # Header row > 0 and multi-sheet
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="First", startrow=2, index=False)
+        df.iloc[:1].to_excel(writer, sheet_name="Second", index=False)
+    loaded_h, _ = load_file_bytes(buf.getvalue(), "offset.xlsx", sheet_name="First", header_row=2)
+    assert loaded_h.shape == df.shape
+    assert list(loaded_h.columns) == list(df.columns)
+    loaded_s2, _ = load_file_bytes(buf.getvalue(), "offset.xlsx", sheet_name="Second")
+    assert len(loaded_s2) == 1
+
+
+def test_classify_shared_columns_mixed_numeric_and_string():
+    t1 = pd.DataFrame(
+        {
+            "ID": ["A", "B", "C"],
+            "MW": [10.0, 20.0, 30.0],
+            "Note": ["same", "same", "same"],
+            "Score": [1.5, 2.5, 3.5],
+        }
+    )
+    t2 = pd.DataFrame(
+        {
+            "ID": ["A", "B", "C"],
+            "MW": [10.0, 20.0, 30.0],
+            "Note": ["same", "same", "same"],
+            "Score": [9.1, 0.2, 8.8],
+        }
+    )
+    same_cols, diff_cols, pct = classify_shared_columns([("t1.xlsx", t1), ("t2.xlsx", t2)])
+    assert same_cols == ["MW", "Note"]
+    assert diff_cols == ["Score"]
+    assert pct["MW"] == 100.0
+    assert pct["Note"] == 100.0
+    assert pct["Score"] == 0.0

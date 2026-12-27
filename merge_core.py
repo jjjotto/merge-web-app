@@ -12,6 +12,8 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import openpyxl
 import pandas as pd
 from Bio import SeqIO
 
@@ -250,6 +252,49 @@ def parse_fasta_bytes(raw_bytes: bytes, encoding: str | None = None) -> pd.DataF
     return df
 
 
+def _read_xlsx_fast(
+    payload: bytes,
+    sheet_name: str | int = 0,
+    header_row: int = 0,
+) -> pd.DataFrame:
+    """Fast streaming .xlsx reader using openpyxl read_only + reset_dimensions."""
+    wb = openpyxl.load_workbook(BytesIO(payload), read_only=True, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[sheet_name]] if isinstance(sheet_name, int) else wb[sheet_name]
+        # Proteome Discoverer and similar tools emit <dimension ref="A1:A1"/>
+        ws.reset_dimensions()
+        rows_iter = ws.iter_rows(values_only=True)
+        for _ in range(header_row):
+            next(rows_iter, None)
+        header = next(rows_iter, None)
+        if header is None:
+            return pd.DataFrame()
+
+        cols: list[str] = []
+        seen: dict[str, int] = {}
+        for idx, h in enumerate(header):
+            name = f"Unnamed: {idx}" if h is None or str(h).strip() == "" else str(h)
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}.{seen[name]}"
+            else:
+                seen[name] = 0
+            cols.append(name)
+
+        n_cols = len(cols)
+        data: list[tuple[Any, ...]] = []
+        for r in rows_iter:
+            if any(v is not None for v in r):
+                if len(r) < n_cols:
+                    r = r + (None,) * (n_cols - len(r))
+                elif len(r) > n_cols:
+                    r = r[:n_cols]
+                data.append(r)
+        return pd.DataFrame(data, columns=cols)
+    finally:
+        wb.close()
+
+
 def load_file_bytes(
     raw_bytes: bytes,
     filename: str,
@@ -274,7 +319,13 @@ def load_file_bytes(
         enc = encoding or detect_encoding(payload)
         df = parse_fasta_bytes(payload, encoding=enc)
         meta["encoding"] = enc
-    elif ext in ("xlsx", "xls"):
+    elif ext == "xlsx":
+        try:
+            df = _read_xlsx_fast(payload, sheet_name=sheet_name, header_row=header_row)
+        except Exception:
+            df = pd.read_excel(BytesIO(payload), sheet_name=sheet_name, header=header_row)
+        meta["sheet_name"] = sheet_name
+    elif ext == "xls":
         df = pd.read_excel(BytesIO(payload), sheet_name=sheet_name, header=header_row)
         meta["sheet_name"] = sheet_name
     elif ext == "json":
@@ -323,8 +374,9 @@ def normalize_key_series(
     vals = series[mask].astype(str)
     if trim_spaces:
         vals = vals.str.strip()
-    # Convert float-like integers (e.g. "12345.0") to "12345"
-    vals = vals.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
+    # Convert float-like integers (e.g. "12345.0") to "12345" only when dots exist
+    if vals.str.contains(".", regex=False).any():
+        vals = vals.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
     if ignore_case:
         vals = vals.str.lower()
 
@@ -661,16 +713,70 @@ class MultiMergeResult:
     match_status: pd.Series = field(default_factory=lambda: pd.Series(dtype="object"))
 
 
-def _unique_file_labels(filenames: list[str]) -> list[str]:
-    """Return unique short column-suffix labels derived from filenames."""
+_LABEL_DELIMS = set("_- .")
+
+
+def unique_file_labels(filenames: list[str], shorten: bool = False) -> list[str]:
+    """Return unique short column-suffix labels derived from filenames.
+
+    When shorten=True and 2+ files share a long common prefix or suffix (>= 6 chars),
+    strips the shared portion on token boundaries (falling back to full stems if
+    shortening would create empty or colliding names).
+    """
+    full_stems = [clean_output_stem(name) for name in filenames]
+    stems = list(full_stems)
+
+    if shorten and len(stems) >= 2:
+        # Longest common prefix across all stems
+        min_len = min(len(s) for s in stems)
+        prefix_len = 0
+        while prefix_len < min_len and all(s[prefix_len] == stems[0][prefix_len] for s in stems):
+            prefix_len += 1
+        # Snap back to last delimiter so tokens/numbers aren't cut mid-word
+        if prefix_len < min_len:
+            snap = prefix_len
+            while snap > 0 and stems[0][snap - 1] not in _LABEL_DELIMS:
+                snap -= 1
+            prefix_len = snap
+        if prefix_len >= 6:
+            trimmed = [s[prefix_len:] for s in stems]
+        else:
+            trimmed = list(stems)
+
+        # Longest common suffix across remaining stems
+        min_len_s = min(len(s) for s in trimmed)
+        suffix_len = 0
+        while suffix_len < min_len_s and all(
+            s[len(s) - 1 - suffix_len] == trimmed[0][len(trimmed[0]) - 1 - suffix_len]
+            for s in trimmed
+        ):
+            suffix_len += 1
+        # Snap forward to first delimiter
+        if suffix_len < min_len_s:
+            snap = suffix_len
+            while snap > 0 and trimmed[0][len(trimmed[0]) - snap] not in _LABEL_DELIMS:
+                snap -= 1
+            suffix_len = snap
+        if suffix_len >= 6:
+            trimmed = [s[:-suffix_len] if suffix_len > 0 else s for s in trimmed]
+
+        trimmed = [s.strip("_- .") for s in trimmed]
+        # Only accept shortened stems if non-empty and uniqueness is preserved
+        if all(trimmed) and len(set(trimmed)) == len(set(full_stems)):
+            stems = trimmed
+
     counts: dict[str, int] = {}
     labels: list[str] = []
-    for name in filenames:
-        stem = clean_output_stem(name)
+    for stem in stems:
         seen = counts.get(stem, 0) + 1
         counts[stem] = seen
         labels.append(stem if seen == 1 else f"{stem}_{seen}")
     return labels
+
+
+def _unique_file_labels(filenames: list[str], shorten: bool = False) -> list[str]:
+    """Backwards-compatible alias for unique_file_labels."""
+    return unique_file_labels(filenames, shorten=shorten)
 
 
 def classify_shared_columns(
@@ -717,18 +823,43 @@ def classify_shared_columns(
     if not shared_cols:
         return [], [], {}
 
-    # Precompute normalized key series per table once
-    norm_keys: list[pd.Series] = [
-        normalize_key_series(fdf[all_keys[idx]], ignore_case=ignore_case, trim_spaces=trim_spaces)
-        if all_keys[idx] in fdf.columns
-        else pd.Series(pd.NA, index=fdf.index, dtype="object")
-        for idx, (_fname, fdf) in enumerate(tables)
-    ]
+    # Precompute deduplicated normalized key Index -> row position per table ONCE
+    key_pos_maps: list[pd.Series] = []
+    for idx, (_fname, fdf) in enumerate(tables):
+        key_col = all_keys[idx]
+        if key_col not in fdf.columns or fdf.empty:
+            key_pos_maps.append(pd.Series(dtype="int64"))
+            continue
+        nk = normalize_key_series(fdf[key_col], ignore_case=ignore_case, trim_spaces=trim_spaces)
+        valid_mask = nk.notna()
+        nk_valid = nk[valid_mask]
+        pos_arr = np.flatnonzero(valid_mask.to_numpy())
+        dedup_mask = ~nk_valid.duplicated(keep="first").to_numpy()
+        key_pos_maps.append(
+            pd.Series(pos_arr[dedup_mask], index=pd.Index(nk_valid.to_numpy()[dedup_mask]))
+        )
 
-    def _norm_val_series(s: pd.Series) -> pd.Series:
-        out = s.astype(str).str.strip()
-        out = out.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
-        return out
+    # Cache aligned integer row positions per (ref_idx, other_idx) pair
+    pair_positions: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+    def _get_pair_pos(ref_idx: int, oth_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        pair_key = (ref_idx, oth_idx)
+        if pair_key not in pair_positions:
+            m1 = key_pos_maps[ref_idx]
+            m2 = key_pos_maps[oth_idx]
+            if m1.empty or m2.empty:
+                empty = np.empty(0, dtype=np.int64)
+                pair_positions[pair_key] = (empty, empty)
+            else:
+                common = m1.index.intersection(m2.index)[:sample_size]
+                if len(common) == 0:
+                    empty = np.empty(0, dtype=np.int64)
+                    pair_positions[pair_key] = (empty, empty)
+                else:
+                    p1 = m1.loc[common].to_numpy(dtype=np.int64, copy=False)
+                    p2 = m2.loc[common].to_numpy(dtype=np.int64, copy=False)
+                    pair_positions[pair_key] = (p1, p2)
+        return pair_positions[pair_key]
 
     shared_same_cols: list[str] = []
     shared_diff_cols: list[str] = []
@@ -737,31 +868,37 @@ def classify_shared_columns(
     for col in shared_cols:
         idxs = col_appearances[col]
         ref_idx = idxs[0]
-        ref_key_s = norm_keys[ref_idx]
-        ref_val_s = tables[ref_idx][1][col]
-        ref_df = pd.DataFrame({"_k": ref_key_s, "_v1": ref_val_s})
-        ref_df = ref_df[ref_df["_k"].notna() & ref_df["_v1"].notna()].drop_duplicates(
-            subset=["_k"], keep="first"
-        )
+        ref_series = tables[ref_idx][1][col]
 
         total_compared = 0
         total_equal = 0
 
         for other_idx in idxs[1:]:
-            oth_df = pd.DataFrame({"_k": norm_keys[other_idx], "_v2": tables[other_idx][1][col]})
-            oth_df = oth_df[oth_df["_k"].notna() & oth_df["_v2"].notna()].drop_duplicates(
-                subset=["_k"], keep="first"
-            )
-            joined = pd.merge(ref_df, oth_df, on="_k", how="inner")
-            if joined.empty:
+            p1, p2 = _get_pair_pos(ref_idx, other_idx)
+            if len(p1) == 0:
                 continue
-            if len(joined) > sample_size:
-                joined = joined.head(sample_size)
-            v1 = _norm_val_series(joined["_v1"])
-            v2 = _norm_val_series(joined["_v2"])
-            eq_count = int((v1 == v2).sum())
+            s1 = ref_series.iloc[p1]
+            s2 = tables[other_idx][1][col].iloc[p2]
+            both_valid = s1.notna().to_numpy() & s2.notna().to_numpy()
+            if not both_valid.any():
+                continue
+            v1 = s1.iloc[both_valid]
+            v2 = s2.iloc[both_valid]
+            n_cmp = len(v1)
+            if pd.api.types.is_numeric_dtype(v1) and pd.api.types.is_numeric_dtype(v2):
+                a1 = v1.to_numpy(dtype=float, na_value=np.nan)
+                a2 = v2.to_numpy(dtype=float, na_value=np.nan)
+                eq_count = int(np.isclose(a1, a2, rtol=1e-9, atol=1e-9).sum())
+            else:
+                t1 = v1.astype(str).str.strip()
+                t2 = v2.astype(str).str.strip()
+                if t1.str.contains(".", regex=False).any():
+                    t1 = t1.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
+                if t2.str.contains(".", regex=False).any():
+                    t2 = t2.str.replace(r"^([-+]?\d+)\.0+$", r"\1", regex=True)
+                eq_count = int((t1.to_numpy() == t2.to_numpy()).sum())
             total_equal += eq_count
-            total_compared += len(joined)
+            total_compared += n_cmp
 
         agreement = (total_equal / total_compared) if total_compared > 0 else 1.0
         pct = round(agreement * 100.0, 1)
@@ -772,6 +909,70 @@ def classify_shared_columns(
             shared_diff_cols.append(col)
 
     return shared_same_cols, shared_diff_cols, agreement_pct
+
+
+def reorder_merged_columns(
+    df: pd.DataFrame,
+    shared_col_order: list[str] | None = None,
+    per_file_col_order: list[str] | None = None,
+    file_labels: list[str] | None = None,
+    group_by: str = "metric",
+) -> pd.DataFrame:
+    """Reorder columns instantaneously without re-running the merge.
+
+    - Non-per-file columns appear first; any columns listed in shared_col_order
+      follow that exact sequence.
+    - Per-file columns matching "{col} ({lbl})" are ordered either grouped by
+      "metric" (default) or grouped by "file".
+    - Any remaining columns are appended at the end so nothing is dropped.
+    """
+    if df.empty and len(df.columns) == 0:
+        return df
+
+    existing = list(df.columns)
+    existing_set = set(existing)
+    pf_cols = list(dict.fromkeys(per_file_col_order or []))
+    labels = list(dict.fromkeys(file_labels or []))
+    shared_order = [c for c in dict.fromkeys(shared_col_order or []) if c in existing_set]
+
+    per_file_ordered: list[str] = []
+    per_file_set: set[str] = set()
+    if pf_cols and labels:
+        if group_by == "file":
+            pairs = ((col, lbl) for lbl in labels for col in pf_cols)
+        else:
+            pairs = ((col, lbl) for col in pf_cols for lbl in labels)
+        for col, lbl in pairs:
+            cname = f"{col} ({lbl})"
+            if cname in existing_set and cname not in per_file_set:
+                per_file_ordered.append(cname)
+                per_file_set.add(cname)
+
+    non_pf = [c for c in existing if c not in per_file_set]
+    shared_set = set(shared_order)
+    # Place non-shared/key columns first in their original relative position,
+    # then splice shared_order in the user's exact dragged order.
+    leading = [c for c in non_pf if c not in shared_set]
+    ordered_shared = [c for c in shared_order if c not in per_file_set]
+
+    # Try to preserve natural table position by inserting shared cols where the
+    # first shared col originally appeared in non_pf.
+    if ordered_shared:
+        first_pos = next((i for i, c in enumerate(non_pf) if c in shared_set), len(non_pf))
+        prefix = [c for c in non_pf[:first_pos] if c not in shared_set]
+        suffix = [c for c in non_pf[first_pos:] if c not in shared_set]
+        front = prefix + ordered_shared + suffix
+    else:
+        front = leading
+
+    final_cols = front + per_file_ordered
+    final_set = set(final_cols)
+    if len(final_cols) < len(existing):
+        final_cols.extend(c for c in existing if c not in final_set)
+
+    if final_cols == existing:
+        return df
+    return df[final_cols]
 
 
 def merge_multiple_tables(
@@ -786,13 +987,14 @@ def merge_multiple_tables(
     split_semicolon: bool = False,
     per_file_cols: list[str] | None = None,
     group_per_file_cols: bool = True,
+    shorten_file_labels: bool = False,
 ) -> MultiMergeResult:
     """Sequentially merge 2+ tables into one combined DataFrame using auto-detected or overridden keys."""
     if len(tables) < 2:
         raise ValueError("At least 2 tables are required to merge.")
 
     overrides = key_overrides or {}
-    file_labels = _unique_file_labels([name for name, _df in tables])
+    file_labels = unique_file_labels([name for name, _df in tables], shorten=shorten_file_labels)
     per_file_list = list(dict.fromkeys(per_file_cols or []))
     per_file_set = set(per_file_list)
 
@@ -951,10 +1153,21 @@ def clean_output_stem(filename: str) -> str:
 
 
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
-    """Serialize DataFrame to .xlsx bytes."""
+    """Serialize DataFrame to .xlsx bytes using streaming openpyxl write_only mode."""
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet(title="Sheet1")
+    ws.append([str(c) for c in df.columns])
+
+    if not df.empty:
+        cleaned = df.astype(object).where(pd.notna(df), None)
+        for row in cleaned.itertuples(index=False, name=None):
+            try:
+                ws.append(row)
+            except ValueError:
+                ws.append(tuple(v if isinstance(v, (int, float, str, bool, type(None))) else str(v) for v in row))
+
     output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False)
+    wb.save(output)
     return output.getvalue()
 
 

@@ -8,6 +8,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from drag_board import column_organizer_board, sortable_pill_list
 from merge_core import (
     MERGE_MODE_BY_LABEL,
     MERGE_MODES,
@@ -22,12 +23,14 @@ from merge_core import (
     load_file_bytes,
     merge_multiple_tables,
     merge_tables,
+    reorder_merged_columns,
     stack_tables,
     suggest_key_pair,
     to_csv_bytes,
     to_excel_bytes,
     to_tsv_bytes,
     to_zip_bytes,
+    unique_file_labels,
 )
 
 APP_DIR = Path(__file__).parent
@@ -145,7 +148,7 @@ def _render_lazy_download(
     sig = (cache_signature, fmt)
     with c2:
         st.write("")
-        if st.button("Prepare download", key=f"{key_prefix}_prep", use_container_width=True):
+        if st.button("Prepare download", key=f"{key_prefix}_prep", width="stretch"):
             with st.spinner("Preparing full download..."):
                 df_full = build_df_fn()
                 data, ext, mime = _serialize_df(df_full, fmt)
@@ -160,7 +163,7 @@ def _render_lazy_download(
             file_name=f"{stem}.{ext}",
             mime=mime,
             key=f"{key_prefix}_dl_btn",
-            use_container_width=True,
+            width="stretch",
         )
 
 
@@ -318,20 +321,18 @@ def _render_unified_merge(
     st.subheader("2. Merged result")
 
     file_names = [name for name, _df, _k in entries]
+    entry_by_name = {name: entry for name, entry in zip(file_names, entries)}
     mode_labels = [label for _code, label, _help, _how in UNIFIED_MERGE_MODES]
 
-    c1, c2 = st.columns([1, 1.6])
-    with c1:
-        base_choice = st.selectbox(
-            "Starting file",
-            options=file_names,
-            index=0,
-            key="uni_base_file",
-            help="Sets the initial column order (and which IDs to keep if you choose 'Keep only IDs from the starting file').",
-        )
-
-    base_idx = file_names.index(base_choice)
-    ordered_entries = [entries[base_idx]] + [e for i, e in enumerate(entries) if i != base_idx]
+    # Drag-and-drop file order (first file is the starting file & sets left-to-right column order)
+    ordered_names = sortable_pill_list(
+        items=file_names,
+        key="uni_file_order",
+        label="File order (drag to reorder — first file is the starting file)",
+        badge_first="Start",
+        help_text="Sets the starting file and left-to-right order of per-file columns",
+    )
+    ordered_entries = [entry_by_name[n] for n in ordered_names]
 
     # Read any previously selected per-step key overrides from session_state
     key_overrides: dict[str, tuple[str, str]] = {}
@@ -341,13 +342,13 @@ def _render_unified_merge(
         if lk and rk:
             key_overrides[fname] = (lk, rk)
 
-    # Auto-classify shared columns as identical vs. differing per file (cached per file set)
-    file_set_sig = tuple((name, ckey) for name, _df, ckey in ordered_entries)
+    # Auto-classify shared columns as identical vs. differing per file (cached per unordered file set)
+    file_set_key = tuple(sorted((name, ckey) for name, _df, ckey in entries))
     override_sig = tuple(sorted(key_overrides.items()))
     col_class_cache: dict[
         tuple[Any, ...], tuple[list[str], list[str], dict[str, float]]
     ] = st.session_state.setdefault("_col_class_cache", {})
-    cc_key = (file_set_sig, override_sig)
+    cc_key = (file_set_key, override_sig)
     if cc_key not in col_class_cache:
         if len(col_class_cache) >= 24:
             col_class_cache.clear()
@@ -355,62 +356,63 @@ def _render_unified_merge(
             tables=[(name, df) for name, df, _k in ordered_entries],
             key_overrides=key_overrides,
         )
-    shared_same_cols, shared_diff_cols, _agreement_pct = col_class_cache[cc_key]
-    all_shared_cols = shared_same_cols + shared_diff_cols
+    shared_same_cols, shared_diff_cols, agreement_pct = col_class_cache[cc_key]
 
     combine_all_label = UNIFIED_MERGE_MODES[0][1]
     default_mode_label = UNIFIED_MERGE_MODES[1][1]
 
-    if st.session_state.get("_uni_last_file_sig") != file_set_sig:
-        st.session_state["_uni_last_file_sig"] = file_set_sig
-        st.session_state["uni_per_file_cols"] = list(shared_diff_cols)
+    if st.session_state.get("_uni_last_file_sig") != file_set_key:
+        st.session_state["_uni_last_file_sig"] = file_set_key
+        st.session_state["_uni_board_gen"] = st.session_state.get("_uni_board_gen", 0) + 1
         st.session_state["uni_mode"] = (
             combine_all_label if shared_diff_cols else default_mode_label
         )
-    else:
-        if st.session_state.get("uni_mode") not in mode_labels:
-            st.session_state["uni_mode"] = default_mode_label
-        if "uni_per_file_cols" in st.session_state:
-            st.session_state["uni_per_file_cols"] = [
-                c for c in st.session_state["uni_per_file_cols"] if c in all_shared_cols
-            ]
+    elif st.session_state.get("uni_mode") not in mode_labels:
+        st.session_state["uni_mode"] = default_mode_label
 
-    with c2:
-        mode_label = st.selectbox(
-            "How to combine rows",
-            options=mode_labels,
-            key="uni_mode",
-        )
+    mode_label = st.selectbox(
+        "How to combine rows",
+        options=mode_labels,
+        key="uni_mode",
+    )
     mode_code = UNIFIED_MODE_BY_LABEL[mode_label]
 
-    selected_per_file_cols: list[str] = []
-    if all_shared_cols:
-        selected_per_file_cols = st.multiselect(
-            "Columns with values that differ per file (keep a separate column for each file)",
-            options=all_shared_cols,
-            key="uni_per_file_cols",
-            help=(
-                "Selected columns are kept separately for each file (labeled with the filename). "
-                "All other shared columns are merged into one column, filling any blank cells automatically."
-            ),
+    board_gen = st.session_state.get("_uni_board_gen", 0)
+    ordered_shared_cols: list[str] = list(shared_same_cols)
+    selected_per_file_cols: list[str] = list(shared_diff_cols)
+    group_by = "metric"
+    shorten_labels = True
+
+    if shared_same_cols or shared_diff_cols:
+        ordered_shared_cols, selected_per_file_cols = column_organizer_board(
+            shared_cols=shared_same_cols,
+            per_file_cols=shared_diff_cols,
+            agreement_pct=agreement_pct,
+            key=f"uni_col_board_{board_gen}",
         )
-        kept_once_cols = [c for c in all_shared_cols if c not in selected_per_file_cols]
-        summary_parts: list[str] = []
-        if kept_once_cols:
-            summary_parts.append(
-                "Kept once (shared): " + ", ".join(f"`{c}`" for c in kept_once_cols)
-            )
         if selected_per_file_cols:
-            summary_parts.append(
-                "Kept per file: " + ", ".join(f"`{c}`" for c in selected_per_file_cols)
-            )
-        if summary_parts:
-            st.caption(" • ".join(summary_parts))
+            opt1, opt2 = st.columns([1.2, 1.8])
+            with opt1:
+                group_choice = st.radio(
+                    "Group per-file columns by",
+                    options=["Metric", "File"],
+                    horizontal=True,
+                    key="uni_group_by",
+                )
+                group_by = "metric" if group_choice == "Metric" else "file"
+            with opt2:
+                st.write("")
+                shorten_labels = st.checkbox(
+                    "Shorten common filename prefixes/suffixes in headers",
+                    value=True,
+                    key="uni_shorten_labels",
+                )
 
     remove_dup_cols, fill_missing, ignore_case, split_semicolon, dup_strategy = (
         _render_matching_options("uni")
     )
 
+    # Decouple column ordering from the cached merge so dragging pills is instant (< 1 ms)
     merge_params: dict[str, Any] = {
         "mode": mode_code,
         "remove_duplicate_cols": remove_dup_cols,
@@ -419,8 +421,9 @@ def _render_unified_merge(
         "ignore_case": ignore_case,
         "trim_spaces": True,
         "split_semicolon": split_semicolon,
-        "per_file_cols": selected_per_file_cols,
-        "group_per_file_cols": True,
+        "per_file_cols": sorted(selected_per_file_cols),
+        "group_per_file_cols": False,
+        "shorten_file_labels": shorten_labels,
     }
 
     base_df = ordered_entries[0][1]
@@ -430,6 +433,17 @@ def _render_unified_merge(
         key_overrides=key_overrides,
         merge_params=merge_params,
         is_preview=is_large,
+    )
+
+    file_labels = unique_file_labels(
+        [name for name, _df, _k in ordered_entries], shorten=shorten_labels
+    )
+    ordered_preview_df = reorder_merged_columns(
+        preview_res.df,
+        shared_col_order=ordered_shared_cols,
+        per_file_col_order=selected_per_file_cols,
+        file_labels=file_labels,
+        group_by=group_by,
     )
 
     # Show compact per-step auto-match breakdown
@@ -497,10 +511,11 @@ def _render_unified_merge(
                 if c not in available_cols and c != step_sum.right_key:
                     available_cols.append(c)
 
-    preview_out_df = preview_res.df
+    preview_out_df = ordered_preview_df
     drop_cols: list[str] = []
+    custom_col_order: list[str] | None = None
     renames: dict[str, str] = {}
-    with st.expander("Drop or rename final columns (optional)", expanded=False):
+    with st.expander("Reorder, drop, or rename final columns (optional)", expanded=False):
         drop_cols = st.multiselect(
             "Drop columns from final output",
             options=list(preview_out_df.columns),
@@ -509,6 +524,15 @@ def _render_unified_merge(
         )
         if drop_cols:
             preview_out_df = preview_out_df.drop(columns=drop_cols)
+        if st.checkbox("Reorder final columns (drag and drop)", key="uni_reorder_toggle"):
+            cols_before_order = list(preview_out_df.columns)
+            custom_col_order = sortable_pill_list(
+                items=cols_before_order,
+                key="uni_final_col_order",
+                label="Drag columns into your desired output order",
+            )
+            if custom_col_order != cols_before_order:
+                preview_out_df = preview_out_df[custom_col_order]
         if st.checkbox("Rename columns", key="uni_rename_toggle"):
             for col in preview_out_df.columns:
                 new_col = st.text_input(
@@ -533,7 +557,7 @@ def _render_unified_merge(
     elif filter_choice == "Unmatched only":
         filtered_df = preview_out_df[preview_res.match_status != "Matched"]
 
-    st.dataframe(filtered_df.head(100), use_container_width=True)
+    st.dataframe(filtered_df.head(100), width="stretch")
     if len(filtered_df) > 100:
         st.caption(f"Showing first 100 of {len(filtered_df):,} preview rows.")
 
@@ -544,9 +568,19 @@ def _render_unified_merge(
             merge_params=merge_params,
             is_preview=False,
         )
-        df_final = full_res.df
+        df_final = reorder_merged_columns(
+            full_res.df,
+            shared_col_order=ordered_shared_cols,
+            per_file_col_order=selected_per_file_cols,
+            file_labels=file_labels,
+            group_by=group_by,
+        )
         if drop_cols:
             df_final = df_final.drop(columns=[c for c in drop_cols if c in df_final.columns])
+        if custom_col_order:
+            valid_order = [c for c in custom_col_order if c in df_final.columns]
+            valid_order.extend(c for c in df_final.columns if c not in set(valid_order))
+            df_final = df_final[valid_order]
         if renames:
             df_final = df_final.rename(columns=renames)
         return df_final
@@ -555,8 +589,12 @@ def _render_unified_merge(
         tuple((n, k) for n, _d, k in ordered_entries),
         tuple(sorted(key_overrides.items())),
         tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(merge_params.items())),
+        tuple(ordered_shared_cols),
         tuple(selected_per_file_cols),
+        group_by,
+        shorten_labels,
         tuple(drop_cols),
+        tuple(custom_col_order) if custom_col_order else (),
         tuple(sorted(renames.items())),
     )
     _render_lazy_download(
@@ -691,8 +729,9 @@ def _render_single_annotation(
 
     preview_out_df = preview_res.df
     drop_cols: list[str] = []
+    custom_col_order: list[str] | None = None
     renames: dict[str, str] = {}
-    with st.expander("Drop or rename final columns (optional)", expanded=False):
+    with st.expander("Reorder, drop, or rename final columns (optional)", expanded=False):
         drop_cols = st.multiselect(
             "Drop columns from final output",
             options=list(preview_out_df.columns),
@@ -701,6 +740,15 @@ def _render_single_annotation(
         )
         if drop_cols:
             preview_out_df = preview_out_df.drop(columns=drop_cols)
+        if st.checkbox("Reorder final columns (drag and drop)", key=f"reorder_toggle_{idx}_{tname}"):
+            cols_before_order = list(preview_out_df.columns)
+            custom_col_order = sortable_pill_list(
+                items=cols_before_order,
+                key=f"final_col_order_{idx}_{tname}",
+                label="Drag columns into your desired output order",
+            )
+            if custom_col_order != cols_before_order:
+                preview_out_df = preview_out_df[custom_col_order]
         if st.checkbox("Rename columns", key=f"rename_toggle_{idx}_{tname}"):
             for col in preview_out_df.columns:
                 new_col = st.text_input(
@@ -725,7 +773,7 @@ def _render_single_annotation(
     elif filter_choice == "Unmatched only":
         filtered_df = preview_out_df[preview_res.match_status != "Matched"]
 
-    st.dataframe(filtered_df.head(100), use_container_width=True)
+    st.dataframe(filtered_df.head(100), width="stretch")
     if len(filtered_df) > 100:
         st.caption(f"Showing first 100 of {len(filtered_df):,} preview rows.")
 
@@ -741,6 +789,10 @@ def _render_single_annotation(
         df_final = full_res.df
         if drop_cols:
             df_final = df_final.drop(columns=[c for c in drop_cols if c in df_final.columns])
+        if custom_col_order:
+            valid_order = [c for c in custom_col_order if c in df_final.columns]
+            valid_order.extend(c for c in df_final.columns if c not in set(valid_order))
+            df_final = df_final[valid_order]
         if renames:
             df_final = df_final.rename(columns=renames)
         return df_final
@@ -751,6 +803,7 @@ def _render_single_annotation(
         lookup_cache_key,
         tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(merge_params.items())),
         tuple(drop_cols),
+        tuple(custom_col_order) if custom_col_order else (),
         tuple(sorted(renames.items())),
     )
     _render_lazy_download(
@@ -860,7 +913,7 @@ def _render_annotate_workflow(
         z1, z2 = st.columns(2)
 
         with z1:
-            if st.button("Prepare Excel ZIP", key="prep_zip_xlsx", use_container_width=True):
+            if st.button("Prepare Excel ZIP", key="prep_zip_xlsx", width="stretch"):
                 with st.spinner("Building Excel ZIP..."):
                     zip_cache["xlsx"] = (
                         all_sig,
@@ -881,11 +934,11 @@ def _render_annotate_workflow(
                     file_name="annotated_excel_files.zip",
                     mime="application/zip",
                     key="dl_zip_xlsx",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
         with z2:
-            if st.button("Prepare CSV ZIP", key="prep_zip_csv", use_container_width=True):
+            if st.button("Prepare CSV ZIP", key="prep_zip_csv", width="stretch"):
                 with st.spinner("Building CSV ZIP..."):
                     zip_cache["csv"] = (
                         all_sig,
@@ -906,7 +959,7 @@ def _render_annotate_workflow(
                     file_name="annotated_csv_files.zip",
                     mime="application/zip",
                     key="dl_zip_csv",
-                    use_container_width=True,
+                    width="stretch",
                 )
 
 
@@ -920,7 +973,7 @@ def main() -> None:
         )
     with btn_col:
         st.write("")
-        if st.button("Try with sample files", use_container_width=True):
+        if st.button("Try with sample files", width="stretch"):
             st.session_state["use_sample_files"] = True
 
     workflow = st.radio(
@@ -1000,7 +1053,7 @@ def main() -> None:
             drop_exact_duplicates=drop_dups,
         )
         st.metric("Combined rows", f"{len(stacked_df):,}")
-        st.dataframe(stacked_df.head(100), use_container_width=True)
+        st.dataframe(stacked_df.head(100), width="stretch")
         _render_lazy_download(
             stem="stacked_files",
             key_prefix="stack_dl",
