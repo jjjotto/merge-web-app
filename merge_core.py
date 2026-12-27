@@ -29,31 +29,53 @@ SUPPORTED_EXTENSIONS: list[str] = [
     "gz",
 ]
 
-# Plain-English merge modes (code, label, help_text, pandas_how)
+# Plain-English merge modes for Annotate File(s) (code, label, help_text, pandas_how)
 MERGE_MODES: list[tuple[str, str, str, str]] = [
     (
         "enrich",
-        "Keep all rows from my main file and add matching details",
-        "Best for enriching a table: every row from your main file stays, with matching info added.",
+        "Keep all rows from each file and add matching annotations",
+        "Every row in each file stays, with matching annotation columns attached.",
         "left",
     ),
     (
         "matched_only",
-        "Keep only rows found in both files",
-        "Drops rows that do not have a match in both files.",
+        "Keep only rows that match the annotation file",
+        "Drops rows that do not have a match in the annotation file.",
         "inner",
     ),
     (
         "combine_all",
-        "Combine everything from all files (keep all unique IDs)",
-        "Keeps every row from both files, even if a row only appears in one file.",
+        "Keep all rows from both the file and annotation file",
+        "Keeps every row from both files, even if unmatched.",
         "outer",
     ),
     (
         "keep_lookup",
-        "Keep all rows from the added file and attach matches from main",
-        "Keeps every row from the added file and brings in matching columns from your main file.",
+        "Keep all rows from the annotation file and attach matches",
+        "Keeps every row from the annotation file and brings in matching columns from the file.",
         "right",
+    ),
+]
+
+# Plain-English merge modes for multi-file unified merging
+UNIFIED_MERGE_MODES: list[tuple[str, str, str, str]] = [
+    (
+        "combine_all",
+        "Combine all unique IDs across all files",
+        "Keeps every unique ID from every uploaded file, filling shared columns automatically.",
+        "outer",
+    ),
+    (
+        "enrich",
+        "Keep only IDs from the starting file (add matches from others)",
+        "Keeps every row from the starting file and attaches matching columns from the other files.",
+        "left",
+    ),
+    (
+        "matched_only",
+        "Keep only IDs present in every file",
+        "Keeps only rows whose ID appears in all uploaded files.",
+        "inner",
     ),
 ]
 
@@ -62,6 +84,9 @@ MERGE_MODE_BY_CODE: dict[str, tuple[str, str, str]] = {
 }
 MERGE_MODE_BY_LABEL: dict[str, str] = {
     label: code for code, label, _help, _how in MERGE_MODES
+}
+UNIFIED_MODE_BY_LABEL: dict[str, str] = {
+    label: code for code, label, _help, _how in UNIFIED_MERGE_MODES
 }
 
 _COMMON_ID_TOKENS = {

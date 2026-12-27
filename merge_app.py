@@ -14,6 +14,8 @@ from merge_core import (
     MergeResult,
     MultiMergeResult,
     SUPPORTED_EXTENSIONS,
+    UNIFIED_MERGE_MODES,
+    UNIFIED_MODE_BY_LABEL,
     classify_shared_columns,
     clean_output_stem,
     list_excel_sheets,
@@ -234,7 +236,7 @@ def _render_matching_options(key_prefix: str) -> tuple[bool, bool, bool, bool, s
                 key=f"{key_prefix}_dedup_cols",
             )
             fill_missing = st.checkbox(
-                "Fill blank cells in main file from added file",
+                "Fill blank cells in shared columns from other files",
                 value=True,
                 disabled=not remove_dup_cols,
                 key=f"{key_prefix}_fill_missing",
@@ -251,7 +253,7 @@ def _render_matching_options(key_prefix: str) -> tuple[bool, bool, bool, bool, s
                 key=f"{key_prefix}_semi",
             )
             dup_choice = st.radio(
-                "If an added file has duplicate IDs:",
+                "If a file has duplicate IDs:",
                 options=[
                     "Keep first match",
                     "Combine values with '; '",
@@ -316,7 +318,7 @@ def _render_unified_merge(
     st.subheader("2. Merged result")
 
     file_names = [name for name, _df, _k in entries]
-    mode_labels = [label for _code, label, _help, _how in MERGE_MODES]
+    mode_labels = [label for _code, label, _help, _how in UNIFIED_MERGE_MODES]
 
     c1, c2 = st.columns([1, 1.6])
     with c1:
@@ -325,6 +327,7 @@ def _render_unified_merge(
             options=file_names,
             index=0,
             key="uni_base_file",
+            help="Sets the initial column order (and which IDs to keep if you choose 'Keep only IDs from the starting file').",
         )
 
     base_idx = file_names.index(base_choice)
@@ -355,8 +358,8 @@ def _render_unified_merge(
     shared_same_cols, shared_diff_cols, _agreement_pct = col_class_cache[cc_key]
     all_shared_cols = shared_same_cols + shared_diff_cols
 
-    combine_all_label = "Combine everything from all files (keep all unique IDs)"
-    default_mode_label = MERGE_MODES[0][1]
+    combine_all_label = UNIFIED_MERGE_MODES[0][1]
+    default_mode_label = UNIFIED_MERGE_MODES[1][1]
 
     if st.session_state.get("_uni_last_file_sig") != file_set_sig:
         st.session_state["_uni_last_file_sig"] = file_set_sig
@@ -378,7 +381,7 @@ def _render_unified_merge(
             options=mode_labels,
             key="uni_mode",
         )
-    mode_code = MERGE_MODE_BY_LABEL[mode_label]
+    mode_code = UNIFIED_MODE_BY_LABEL[mode_label]
 
     selected_per_file_cols: list[str] = []
     if all_shared_cols:
@@ -667,7 +670,7 @@ def _render_single_annotation(
         )
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Main rows (total)", f"{len(tdf):,}")
+    m1.metric("Input rows (total)", f"{len(tdf):,}")
     m2.metric("Matched (preview)" if is_large else "Matched", f"{preview_res.matched_rows:,}")
     m3.metric("Unmatched (preview)" if is_large else "Unmatched", f"{preview_res.unmatched_rows:,}")
     m4.metric("Match rate", f"{preview_res.match_rate_pct:.1f}%")

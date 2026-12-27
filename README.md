@@ -9,7 +9,7 @@ A beginner-friendly Streamlit web app for merging, annotating, and stacking data
 
 ## Key Features
 - **Zero-config start:** Upload your files and see the merged result immediately — no sidebar setup or mandatory preview clicks.
-- **Plain-English merge modes:** Choose from intuitive options like *"Keep all rows from my main file and add matching details"* instead of SQL join jargon.
+- **Plain-English merge modes:** Choose from intuitive options like *"Combine all unique IDs across all files"* instead of SQL join jargon.
 - **Automatic duplicate column removal & per-file metric detection:** Identical shared columns (e.g., `Description`, `MW in kDa`) are merged once with blank cells filled automatically, while shared columns whose values differ per file (e.g., `% Coverage`, `# Peptides`, `# PSMs`, `# Unique Peptides`) are automatically kept as labeled per-file columns grouped by metric.
 - **Smart key auto-matching:** Automatically suggests the best matching columns across files and normalizes case, whitespace, and `.0` number formatting.
 - **UniProt-aware FASTA parsing:** Extracts `accession`, `entry_name`, `protein_name`, `gene_name`, `organism`, `description`, `sequence`, and `seq_length`.
